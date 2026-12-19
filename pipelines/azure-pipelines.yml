@@ -1,0 +1,97 @@
+# Muster — Azure DevOps Pipeline Template (Headless .NET 11 Native AOT CLI + ACS Email)
+#
+# Mode A (CI / PR): Runs `muster scan` directly on the checked-out repository, generates
+# CycloneDX 1.6 & SPDX 2.3 SBOMs + HTML/CSV reports, enriches against OSV/KEV/EPSS,
+# emails the team via Azure Communication Services, and optionally fails on CISA KEV findings.
+#
+# Mode B (Scheduled): Runs `muster send-reminders` / `--weekly-digest` against PostgreSQL
+# without needing an always-on web server.
+
+trigger:
+  branches:
+    include: [main]
+
+schedules:
+  - cron: "0 8 * * 1"
+    displayName: "Weekly Monday Team MTTR & Remediation Digest"
+    branches:
+      include: [main]
+    always: true
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # Set these as secret pipeline variables (or link an Azure Key Vault Variable Group):
+  # - ACS_CONNECTION_STRING  (Azure Communication Services connection string)
+  # - ACS_SENDER_ADDRESS     (e.g. DoNotReply@<domain>.azurecomm.net)
+  # - MUSTER_EMAIL_TO        (e.g. platform-team@yumait.au)
+  # - DATABASE_URL           (only required for scheduled DB reminders/digests)
+  # - SBOM_MASTER_KEY        (only required for scheduled DB reminders/digests)
+  MUSTER_PORTAL_URL: "https://muster.example.com"
+
+stages:
+  - stage: BuildMusterCli
+    displayName: "Build .NET 11 Native AOT Muster CLI"
+    jobs:
+      - job: PublishCli
+        steps:
+          - task: UseDotNet@2
+            inputs:
+              packageType: sdk
+              version: 11.0.x
+          - script: |
+              sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+              dotnet publish backend/src/SbomTracker.Api/SbomTracker.Api.csproj -c Release -o $(Build.ArtifactStagingDirectory)/muster-cli
+            displayName: "Publish Muster Native AOT CLI"
+          - publish: $(Build.ArtifactStagingDirectory)/muster-cli
+            artifact: muster-cli
+
+  - stage: ScanAndNotify
+    displayName: "SBOM Scan, KEV Gate & ACS Email"
+    dependsOn: BuildMusterCli
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'Schedule'))
+    jobs:
+      - job: SbomScan
+        steps:
+          - download: current
+            artifact: muster-cli
+          - script: |
+              chmod +x $(Pipeline.Workspace)/muster-cli/SbomTracker.Api
+              $(Pipeline.Workspace)/muster-cli/SbomTracker.Api scan \
+                --path "$(Build.SourcesDirectory)" \
+                --repo "$(Build.Repository.Name)" \
+                --project "$(System.TeamProject)" \
+                --branch "$(Build.SourceBranchName)" \
+                --commit "$(Build.SourceVersion)" \
+                --out-cdx "$(Build.ArtifactStagingDirectory)/sbom.cdx.json" \
+                --out-spdx "$(Build.ArtifactStagingDirectory)/sbom.spdx.json" \
+                --out-csv "$(Build.ArtifactStagingDirectory)/findings.csv" \
+                --out-html "$(Build.ArtifactStagingDirectory)/sbom-summary.html" \
+                --portal-url "$(MUSTER_PORTAL_URL)" \
+                --fail-on-kev
+            displayName: "Run Muster SBOM Scan & ACS Alerting"
+            env:
+              ACS_CONNECTION_STRING: $(ACS_CONNECTION_STRING)
+              ACS_SENDER_ADDRESS: $(ACS_SENDER_ADDRESS)
+              MUSTER_EMAIL_TO: $(MUSTER_EMAIL_TO)
+          - publish: $(Build.ArtifactStagingDirectory)
+            artifact: sbom-reports
+            condition: always()
+
+  - stage: WeeklyDigestAndReminders
+    displayName: "Scheduled Weekly MTTR Digest & SLA Reminders"
+    dependsOn: BuildMusterCli
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'Schedule'))
+    jobs:
+      - job: SendDigests
+        steps:
+          - download: current
+            artifact: muster-cli
+          - script: |
+              chmod +x $(Pipeline.Workspace)/muster-cli/SbomTracker.Api
+              $(Pipeline.Workspace)/muster-cli/SbomTracker.Api send-reminders --weekly-digest
+            displayName: "Send Weekly Team MTTR & Outstanding Remediation Digest via ACS"
+            env:
+              DATABASE_URL: $(DATABASE_URL)
+              SBOM_MASTER_KEY: $(SBOM_MASTER_KEY)

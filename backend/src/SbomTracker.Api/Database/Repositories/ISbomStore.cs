@@ -107,4 +107,19 @@ public interface ISbomStore
     Task<IReadOnlyList<NotificationChannelRecord>> ListNotificationChannelsAsync(CancellationToken ct = default);
     Task<NotificationChannelRecord> UpsertNotificationChannelAsync(NotificationChannelRecord channel, CancellationToken ct = default);
     Task DeleteNotificationChannelAsync(Guid id, CancellationToken ct = default);
+
+    // Project-Level Access Grants
+    Task<IReadOnlyList<ProjectAccessGrantRecord>> ListProjectAccessGrantsAsync(CancellationToken ct = default);
+    Task<ProjectAccessGrantRecord> CreateProjectAccessGrantAsync(ProjectAccessGrantRecord grant, CancellationToken ct = default);
+    Task DeleteProjectAccessGrantAsync(Guid id, CancellationToken ct = default);
+
+    // Azure Communication Services Email, Templates & Dispatch Logs
+    Task<AcsEmailSettingsRecord> GetAcsEmailSettingsAsync(CancellationToken ct = default);
+    Task<AcsEmailSettingsRecord> SaveAcsEmailSettingsAsync(AcsEmailSettingsRecord settings, CancellationToken ct = default);
+    Task<IReadOnlyList<EmailTemplateRecord>> ListEmailTemplatesAsync(CancellationToken ct = default);
+    Task<EmailTemplateRecord?> GetEmailTemplateBySlugAsync(string slug, CancellationToken ct = default);
+    Task<EmailTemplateRecord> UpsertEmailTemplateAsync(EmailTemplateRecord template, CancellationToken ct = default);
+    Task DeleteEmailTemplateAsync(Guid id, CancellationToken ct = default);
+    Task<EmailDispatchLogRecord> AddEmailDispatchLogAsync(EmailDispatchLogRecord log, CancellationToken ct = default);
+    Task<IReadOnlyList<EmailDispatchLogRecord>> ListEmailDispatchLogsAsync(string? entityType = null, string? entityId = null, int limit = 100, CancellationToken ct = default);
 }

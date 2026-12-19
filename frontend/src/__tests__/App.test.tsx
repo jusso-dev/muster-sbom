@@ -95,7 +95,7 @@ describe('SBOM Sentinel Frontend', () => {
     expect(screen.queryByText(/Local Development Mode/i)).not.toBeInTheDocument();
   });
 
-  it('renders Dashboard KPIs, KEV count, pwn.watch/cve.now hits and Team SLA compliance', async () => {
+  it('renders Dashboard KPIs, MTTR, KEV count, pwn.watch/cve.now hits and Team SLA compliance', async () => {
     vi.mocked(api.getDashboard).mockResolvedValue({
       totalRepositories: 12,
       scannedRepositories: 10,
@@ -110,31 +110,69 @@ describe('SBOM Sentinel Frontend', () => {
       cveNowHits: 5,
       overdueFindings: 1,
       openReports: 2,
+      overallMttrHours: 18.4,
+      criticalMttrHours: 9.2,
+      highMttrHours: 24.5,
+      kevMttrHours: 6.0,
+      avgOpenAgeHours: 72.0,
+      remediatedCount: 14,
+      remediatedLast30Days: 11,
+      remediationRatePercent: 42.4,
+      outstandingByAge: [
+        { bucket: '< 7d', count: 10 },
+        { bucket: '7-30d', count: 6 },
+        { bucket: '30-90d', count: 2 },
+        { bucket: '> 90d', count: 1 },
+      ],
       teamSlaCompliance: [
         {
           teamId: 't1',
           teamName: 'Platform Engineering',
           openFindings: 6,
+          criticalOpen: 2,
+          kevOpen: 1,
           overdueFindings: 1,
           resolvedFindings: 14,
+          mttrHours: 16.5,
+          avgOpenAgeHours: 48.0,
           slaCompliancePercent: 95.0,
+          notificationEmails: 'platform@yumait.au',
         },
       ],
       recentScans: [],
       ecosystemBreakdown: [{ ecosystem: 'nuget', componentCount: 320 }],
     });
 
+    vi.mocked(api.getAuthConfig).mockResolvedValue({
+      samlConfigured: true,
+      devModeEnabled: false,
+      samlLoginUrl: '/api/auth/saml/login',
+      samlMetadataUrl: '/api/auth/saml/metadata',
+      devPersonas: [],
+    });
+    vi.mocked(api.getMe).mockResolvedValue({
+      userId: 'u1',
+      email: 'admin@yumait.au',
+      displayName: 'Admin',
+      roles: ['SecurityAdmin'],
+      teamIds: [],
+      entraGroups: [],
+    });
+
     render(
       <MemoryRouter>
-        <DashboardPage />
+        <AuthProvider>
+          <DashboardPage />
+        </AuthProvider>
       </MemoryRouter>
     );
 
     await waitFor(() => {
-      expect(screen.getByText('Security & SBOM Overview')).toBeInTheDocument();
+      expect(screen.getByText('Security, Remediation & MTTR Overview')).toBeInTheDocument();
       expect(screen.getByText('10 / 12')).toBeInTheDocument();
       expect(screen.getByText('2 / 5')).toBeInTheDocument();
       expect(screen.getByText('Platform Engineering')).toBeInTheDocument();
+      expect(screen.getByText('16.5h')).toBeInTheDocument();
       expect(screen.getByText('95%')).toBeInTheDocument();
     });
   });

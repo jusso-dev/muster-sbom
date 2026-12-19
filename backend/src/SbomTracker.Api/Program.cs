@@ -1,4 +1,5 @@
 using Npgsql;
+using SbomTracker.Api.Cli;
 using SbomTracker.Api.Configuration;
 using SbomTracker.Api.Database;
 using SbomTracker.Api.Database.Repositories;
@@ -12,6 +13,14 @@ using SbomTracker.Api.Services.Scanners;
 using SbomTracker.Api.Services.ThreatIntel;
 using SbomTracker.Api.Services.Ticketing;
 using SbomTracker.Api.Services.Workers;
+
+// Support running the same .NET 11 Native AOT binary as a headless Azure DevOps Pipeline CLI!
+if (CliRunner.IsCliInvocation(args))
+{
+    var exitCode = await CliRunner.RunAsync(args);
+    Environment.Exit(exitCode);
+    return;
+}
 
 var builder = WebApplication.CreateSlimBuilder(args);
 
@@ -79,10 +88,11 @@ else
     builder.Services.AddSingleton<IKekProvider, MasterKeyKekProvider>();
 builder.Services.AddSingleton<ISecretProtector, EnvelopeSecretProtector>();
 
-// Auth, SAML 2.0 & Entra Group Overage
+// Auth, SAML 2.0, Project Isolation & Entra Group Overage
 builder.Services.AddSingleton<Saml2Service>();
 builder.Services.AddSingleton<IEntraGroupOverageClient, EntraGroupOverageClient>();
 builder.Services.AddSingleton<AuthSessionService>();
+builder.Services.AddSingleton<ProjectAccessResolver>();
 
 // Azure DevOps & Scanners
 builder.Services.AddSingleton<AzureDevOpsClient>();
@@ -104,11 +114,13 @@ builder.Services.AddSingleton<IThreatIntelFeed, CveNowThreatIntelFeed>();
 builder.Services.AddSingleton<IThreatIntelFeed, CustomJsonThreatIntelFeed>();
 builder.Services.AddSingleton<ThreatIntelEnrichmentService>();
 
-// Ticketing & Notifications
+// Ticketing, ACS Email & Notifications
 builder.Services.AddSingleton<ITicketingIntegration, ServiceNowTicketingIntegration>();
 builder.Services.AddSingleton<ITicketingIntegration, JiraTicketingIntegration>();
 builder.Services.AddSingleton<TicketingService>();
 builder.Services.AddSingleton<INotificationDispatcher, NotificationDispatcher>();
+builder.Services.AddSingleton<AzureCommunicationEmailClient>();
+builder.Services.AddSingleton<EmailEscalationService>();
 
 // Background Workers
 builder.Services.AddSingleton<ScanJobQueue>();

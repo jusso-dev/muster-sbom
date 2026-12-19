@@ -24,13 +24,23 @@ export interface CurrentUser {
   entraGroups: string[];
 }
 
+export interface AgingBucket {
+  bucket: string;
+  count: number;
+}
+
 export interface TeamSlaSummary {
   teamId: string;
   teamName: string;
   openFindings: number;
+  criticalOpen: number;
+  kevOpen: number;
   overdueFindings: number;
   resolvedFindings: number;
+  mttrHours?: number | null;
+  avgOpenAgeHours: number;
   slaCompliancePercent: number;
+  notificationEmails: string;
 }
 
 export interface EcosystemCount {
@@ -67,6 +77,15 @@ export interface DashboardSummary {
   cveNowHits: number;
   overdueFindings: number;
   openReports: number;
+  overallMttrHours?: number | null;
+  criticalMttrHours?: number | null;
+  highMttrHours?: number | null;
+  kevMttrHours?: number | null;
+  avgOpenAgeHours: number;
+  remediatedCount: number;
+  remediatedLast30Days: number;
+  remediationRatePercent: number;
+  outstandingByAge: AgingBucket[];
   teamSlaCompliance: TeamSlaSummary[];
   recentScans: ScanJobSummary[];
   ecosystemBreakdown: EcosystemCount[];
@@ -276,6 +295,7 @@ export interface TeamRecord {
   defaultSlaHighDays: number;
   defaultSlaMediumDays: number;
   defaultSlaLowDays: number;
+  notificationEmails?: string;
 }
 
 export interface UserRecord {
@@ -382,4 +402,73 @@ export interface NotificationChannel {
   notifyOnKev: boolean;
   notifyOnSlaBreach: boolean;
   isEnabled: boolean;
+}
+
+export interface ProjectAccessGrant {
+  id: string;
+  orgId: string;
+  projectName: string;
+  principalType: 'User' | 'EntraGroup' | 'Team';
+  principalId: string;
+  principalDisplayName: string;
+  accessLevel: 'Lead' | 'Contributor' | 'ReadOnly';
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ProjectSummary {
+  orgId: string;
+  orgName: string;
+  projectName: string;
+  repositoryCount: number;
+  openFindingsCount: number;
+  grantCount: number;
+  grants: ProjectAccessGrant[];
+}
+
+export interface AcsEmailSettings {
+  endpointUrl: string;
+  hasAccessKey: boolean;
+  senderAddress: string;
+  senderDisplayName: string;
+  isEnabled: boolean;
+  nagEnabled: boolean;
+  nagIntervalHours: number;
+  nagOverdueOnly: boolean;
+  nagKevIntervalHours: number;
+  defaultEscalationEmails: string;
+  updatedAt: string;
+}
+
+export interface EmailTemplate {
+  id: string;
+  slug: string;
+  name: string;
+  eventType: string;
+  subjectTemplate: string;
+  headerTitle: string;
+  bodyHtmlTemplate: string;
+  footerText: string;
+  primaryColor: string;
+  accentColor: string;
+  backgroundColor: string;
+  logoUrl: string;
+  tone: string;
+  isDefault: boolean;
+  updatedAt: string;
+}
+
+export interface EmailDispatchLog {
+  id: number;
+  templateSlug: string;
+  eventType: string;
+  entityType: string;
+  entityId: string;
+  recipients: string;
+  subject: string;
+  provider: string;
+  externalMessageId?: string | null;
+  status: string;
+  errorMessage?: string | null;
+  sentAt: string;
 }

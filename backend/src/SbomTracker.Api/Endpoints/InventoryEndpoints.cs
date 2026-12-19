@@ -1,6 +1,7 @@
 using SbomTracker.Api.Database.Repositories;
 using SbomTracker.Api.Models;
 using SbomTracker.Api.Security;
+using SbomTracker.Api.Services.Notifications;
 using SbomTracker.Api.Services.Reports;
 using SbomTracker.Api.Services.Workers;
 
@@ -12,29 +13,33 @@ public static class InventoryEndpoints
     {
         var api = app.MapGroup("/api").RequireAuthenticated();
 
-        // Dashboard Summary (role + team scoped)
-        api.MapGet("/dashboard", async (HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        // Dashboard Summary — Outstanding Remediation, MTTR (Global & Per-Team) & Project-Isolated Scope
+        api.MapGet("/dashboard", async (HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var allRepos = await store.ListRepositoriesAsync(ct);
-            var visibleRepos = FilterReposForUser(allRepos, user);
+            var visibleRepos = allRepos.Where(r => scope.CanViewRepository(r, user)).ToList();
             var visibleRepoIds = visibleRepos.Select(r => r.Id).ToHashSet();
 
             var allFindings = await store.ListFindingsAsync(ct);
-            var visibleFindings = FilterFindingsForUser(allFindings, visibleRepoIds, user);
+            var visibleFindings = allFindings.Where(f => visibleRepoIds.Contains(f.RepositoryId)).ToList();
 
             var allReports = await store.ListReportsAsync(ct);
-            var visibleReports = user.HasGlobalVisibility
-                ? allReports
-                : allReports.Where(r => user.CanViewTeam(r.AssignedTeamId)).ToList();
+            var visibleReports = allReports.Where(r => visibleRepoIds.Contains(r.RepositoryId)).ToList();
 
             var teams = await store.ListTeamsAsync(ct);
+            var visibleTeamIds = visibleRepos.Where(r => r.DefaultTeamId.HasValue).Select(r => r.DefaultTeamId!.Value)
+                .Concat(visibleFindings.Where(f => f.AssignedTeamId.HasValue).Select(f => f.AssignedTeamId!.Value))
+                .ToHashSet();
             var visibleTeams = user.HasGlobalVisibility
                 ? teams
-                : teams.Where(t => user.CanViewTeam(t.Id)).ToList();
+                : teams.Where(t => user.CanViewTeam(t.Id) || visibleTeamIds.Contains(t.Id)).ToList();
 
             var now = DateTimeOffset.UtcNow;
             var openFindings = visibleFindings.Where(f => !FindingStatuses.IsClosed(f.Status)).ToList();
+            var remediated = visibleFindings.Where(f => f.Status is FindingStatuses.Mitigated or FindingStatuses.Resolved).ToList();
+            var remediated30d = remediated.Count(f => (f.ResolvedAt ?? f.UpdatedAt) >= now.AddDays(-30));
 
             var totalComponents = 0;
             var ecoCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -50,15 +55,46 @@ public static class InventoryEndpoints
                 }
             }
 
+            // Aging buckets for outstanding findings
+            int lt7 = 0, d7to30 = 0, d30to90 = 0, gt90 = 0;
+            double totalOpenAgeHours = 0;
+            foreach (var f in openFindings)
+            {
+                var ageHours = Math.Max(0, (now - f.FirstSeenAt).TotalHours);
+                totalOpenAgeHours += ageHours;
+                var ageDays = ageHours / 24.0;
+                if (ageDays < 7) lt7++;
+                else if (ageDays < 30) d7to30++;
+                else if (ageDays < 90) d30to90++;
+                else gt90++;
+            }
+            var avgOpenAgeHours = openFindings.Count == 0 ? 0.0 : Math.Round(totalOpenAgeHours / openFindings.Count, 1);
+            var remediationRate = visibleFindings.Count == 0
+                ? 100.0
+                : Math.Round((double)remediated.Count / visibleFindings.Count * 100.0, 1);
+
+            var overallMttr = EmailEscalationService.ComputeMttrHours(visibleFindings);
+            var criticalMttr = EmailEscalationService.ComputeMttrHours(visibleFindings.Where(f => f.Severity == SeverityLevels.Critical).ToList());
+            var highMttr = EmailEscalationService.ComputeMttrHours(visibleFindings.Where(f => f.Severity == SeverityLevels.High).ToList());
+            var kevMttr = EmailEscalationService.ComputeMttrHours(visibleFindings.Where(f => f.IsKev).ToList());
+
             var teamSla = visibleTeams.Select(t =>
             {
                 var tf = visibleFindings.Where(f => f.AssignedTeamId == t.Id).ToList();
                 var open = tf.Where(f => !FindingStatuses.IsClosed(f.Status)).ToList();
                 var overdue = open.Count(f => f.SlaDueAt.HasValue && f.SlaDueAt.Value < now);
-                var resolved = tf.Count(f => FindingStatuses.IsClosed(f.Status));
+                var resolved = tf.Count(f => f.Status is FindingStatuses.Mitigated or FindingStatuses.Resolved);
+                var teamMttr = EmailEscalationService.ComputeMttrHours(tf);
+                var teamAvgOpenAge = open.Count == 0
+                    ? 0.0
+                    : Math.Round(open.Average(f => Math.Max(0, (now - f.FirstSeenAt).TotalHours)), 1);
                 var totalEvaluated = tf.Count;
                 var compliant = totalEvaluated == 0 ? 100.0 : Math.Round((double)(totalEvaluated - overdue) / totalEvaluated * 100.0, 1);
-                return new TeamSlaSummaryDto(t.Id, t.Name, open.Count, overdue, resolved, compliant);
+                return new TeamSlaSummaryDto(
+                    t.Id, t.Name, open.Count,
+                    open.Count(f => f.Severity == SeverityLevels.Critical),
+                    open.Count(f => f.IsKev),
+                    overdue, resolved, teamMttr, teamAvgOpenAge, compliant, t.NotificationEmails);
             }).ToList();
 
             var repoNameById = allRepos.ToDictionary(r => r.Id, r => $"{r.ProjectName}/{r.Name}");
@@ -82,21 +118,37 @@ public static class InventoryEndpoints
                 CveNowHits: openFindings.Count(f => f.CveNowActive),
                 OverdueFindings: openFindings.Count(f => f.SlaDueAt.HasValue && f.SlaDueAt.Value < now),
                 OpenReports: visibleReports.Count(r => !FindingStatuses.IsClosed(r.Status)),
+                OverallMttrHours: overallMttr,
+                CriticalMttrHours: criticalMttr,
+                HighMttrHours: highMttr,
+                KevMttrHours: kevMttr,
+                AvgOpenAgeHours: avgOpenAgeHours,
+                RemediatedCount: remediated.Count,
+                RemediatedLast30Days: remediated30d,
+                RemediationRatePercent: remediationRate,
+                OutstandingByAge:
+                [
+                    new AgingBucketDto("< 7d", lt7),
+                    new AgingBucketDto("7-30d", d7to30),
+                    new AgingBucketDto("30-90d", d30to90),
+                    new AgingBucketDto("> 90d", gt90)
+                ],
                 TeamSlaCompliance: teamSla,
                 RecentScans: jobs,
                 EcosystemBreakdown: ecoCounts.OrderByDescending(kv => kv.Value).Select(kv => new EcosystemCountDto(kv.Key, kv.Value)).ToList()));
         });
 
-        // List Repositories
-        api.MapGet("/repositories", async (string? search, string? ecosystem, Guid? teamId, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        // List Repositories (strictly project-isolated)
+        api.MapGet("/repositories", async (string? search, string? ecosystem, Guid? teamId, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var orgs = (await store.ListAzureDevOpsOrgsAsync(ct)).ToDictionary(o => o.Id, o => o.Name);
             var teams = (await store.ListTeamsAsync(ct)).ToDictionary(t => t.Id, t => t.Name);
             var allFindings = await store.ListFindingsAsync(ct);
             var findingsByRepo = allFindings.Where(f => !FindingStatuses.IsClosed(f.Status)).GroupBy(f => f.RepositoryId).ToDictionary(g => g.Key, g => g.ToList());
 
-            var repos = FilterReposForUser(await store.ListRepositoriesAsync(ct), user);
+            var repos = (await store.ListRepositoriesAsync(ct)).Where(r => scope.CanViewRepository(r, user)).ToList();
             var list = new List<RepositoryListItemDto>();
 
             foreach (var r in repos)
@@ -126,12 +178,13 @@ public static class InventoryEndpoints
         });
 
         // Repository Detail
-        api.MapGet("/repositories/{id:guid}", async (Guid id, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapGet("/repositories/{id:guid}", async (Guid id, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var repo = await store.GetRepositoryByIdAsync(id, ct);
             if (repo is null) return Results.NotFound(new ApiErrorResponse("Repository not found."));
-            if (!CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+            if (!scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden: you do not have access to this project.");
 
             var org = await store.GetAzureDevOpsOrgAsync(repo.OrgId, ct);
             var team = repo.DefaultTeamId.HasValue ? await store.GetTeamByIdAsync(repo.DefaultTeamId.Value, ct) : null;
@@ -166,15 +219,13 @@ public static class InventoryEndpoints
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
 
         // Trigger On-Demand Manual / Force Scan
-        api.MapPost("/repositories/{id:guid}/scan", async (Guid id, TriggerScanRequest? req, HttpContext ctx, ISbomStore store, ScanJobQueue queue, CancellationToken ct) =>
+        api.MapPost("/repositories/{id:guid}/scan", async (Guid id, TriggerScanRequest? req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, ScanJobQueue queue, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var repo = await store.GetRepositoryByIdAsync(id, ct);
             if (repo is null) return Results.NotFound(new ApiErrorResponse("Repository not found."));
-
-            var allowed = user.HasGlobalVisibility ||
-                          (repo.DefaultTeamId.HasValue && user.CanManageTeam(repo.DefaultTeamId.Value));
-            if (!allowed) return ApiResults.Error(403, "Forbidden.");
+            if (!scope.CanManageRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var force = req?.Force ?? true;
             var job = await store.CreateScanJobAsync(new ScanJobRecord(
@@ -186,13 +237,14 @@ public static class InventoryEndpoints
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead);
 
         // Snapshot Components
-        api.MapGet("/snapshots/{id:guid}/components", async (Guid id, string? search, string? ecosystem, bool? directOnly, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapGet("/snapshots/{id:guid}/components", async (Guid id, string? search, string? ecosystem, bool? directOnly, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var snap = await store.GetSnapshotByIdAsync(id, ct);
             if (snap is null) return Results.NotFound(new ApiErrorResponse("Snapshot not found."));
             var repo = await store.GetRepositoryByIdAsync(snap.RepositoryId, ct);
-            if (repo is null || !CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var comps = await store.ListComponentsForSnapshotAsync(id, ct);
             var filtered = comps.Where(c =>
@@ -204,25 +256,27 @@ public static class InventoryEndpoints
         });
 
         // Snapshot Diffs
-        api.MapGet("/snapshots/{id:guid}/diffs", async (Guid id, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapGet("/snapshots/{id:guid}/diffs", async (Guid id, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var snap = await store.GetSnapshotByIdAsync(id, ct);
             if (snap is null) return Results.NotFound(new ApiErrorResponse("Snapshot not found."));
             var repo = await store.GetRepositoryByIdAsync(snap.RepositoryId, ct);
-            if (repo is null || !CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             return Results.Ok(await store.ListDiffsForSnapshotAsync(id, ct));
         });
 
         // One-Click SBOM Export (CycloneDX JSON, SPDX JSON, CSV, Printable HTML/PDF)
-        api.MapGet("/snapshots/{id:guid}/export", async (Guid id, string? format, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapGet("/snapshots/{id:guid}/export", async (Guid id, string? format, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var snap = await store.GetSnapshotByIdAsync(id, ct);
             if (snap is null) return Results.NotFound(new ApiErrorResponse("Snapshot not found."));
             var repo = await store.GetRepositoryByIdAsync(snap.RepositoryId, ct);
-            if (repo is null || !CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var fmt = (format ?? "cyclonedx").ToLowerInvariant();
             var safeName = $"{repo.Name}-{snap.CommitSha[..Math.Min(8, snap.CommitSha.Length)]}";
@@ -256,10 +310,11 @@ public static class InventoryEndpoints
         });
 
         // Scan Jobs & Logs
-        api.MapGet("/jobs", async (Guid? repositoryId, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapGet("/jobs", async (Guid? repositoryId, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
-            var repos = FilterReposForUser(await store.ListRepositoriesAsync(ct), user);
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
+            var repos = (await store.ListRepositoriesAsync(ct)).Where(r => scope.CanViewRepository(r, user)).ToList();
             var visibleIds = repos.Select(r => r.Id).ToHashSet();
             var nameMap = repos.ToDictionary(r => r.Id, r => $"{r.ProjectName}/{r.Name}");
 
@@ -270,35 +325,18 @@ public static class InventoryEndpoints
             return Results.Ok(jobs);
         });
 
-        api.MapGet("/jobs/{id:guid}/logs", async (Guid id, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapGet("/jobs/{id:guid}/logs", async (Guid id, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var job = await store.GetScanJobAsync(id, ct);
             if (job is null) return Results.NotFound(new ApiErrorResponse("Scan job not found."));
             var repo = await store.GetRepositoryByIdAsync(job.RepositoryId, ct);
-            if (repo is null || !CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             return Results.Ok(await store.ListScanJobLogsAsync(id, ct));
         });
     }
-
-    internal static bool CanViewRepository(RepositoryRecord repo, AuthenticatedUser user) =>
-        user.HasGlobalVisibility || (repo.DefaultTeamId.HasValue && user.CanViewTeam(repo.DefaultTeamId.Value));
-
-    internal static List<RepositoryRecord> FilterReposForUser(IReadOnlyList<RepositoryRecord> repos, AuthenticatedUser user) =>
-        user.HasGlobalVisibility
-            ? repos.ToList()
-            : repos.Where(r => r.DefaultTeamId.HasValue && user.CanViewTeam(r.DefaultTeamId.Value)).ToList();
-
-    internal static List<VulnerabilityFindingRecord> FilterFindingsForUser(
-        IReadOnlyList<VulnerabilityFindingRecord> findings,
-        HashSet<Guid> visibleRepoIds,
-        AuthenticatedUser user) =>
-        user.HasGlobalVisibility
-            ? findings.ToList()
-            : findings.Where(f =>
-                (f.AssignedTeamId.HasValue && user.CanViewTeam(f.AssignedTeamId.Value)) ||
-                visibleRepoIds.Contains(f.RepositoryId)).ToList();
 
     private static ScanJobSummaryDto ToScanJobSummary(ScanJobRecord j, string repoName) => new(
         j.Id, j.RepositoryId, repoName, j.TriggerType, j.TriggeredBy, j.Status,

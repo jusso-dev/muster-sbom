@@ -10,23 +10,32 @@ import {
   Trash2,
   Plus,
   History,
+  FolderLock,
+  Mail,
 } from 'lucide-react';
 import { api } from '@/api/client';
 import type {
+  AcsEmailSettings,
   AuditLog,
   AutoTicketRule,
   AzureDevOpsOrg,
+  EmailDispatchLog,
+  EmailTemplate,
   GroupRoleMapping,
   NotificationChannel,
+  ProjectSummary,
   SamlSettings,
   TeamRecord,
   ThreatIntelFeed,
   TicketingConnector,
+  UserRecord,
 } from '@/api/types';
 import { Badge, Button, Card, Input, Select, Spinner, Textarea } from '@/components/ui/primitives';
+import { ProjectAccessTab } from '@/components/admin/ProjectAccessTab';
+import { AcsEmailTemplatesTab } from '@/components/admin/AcsEmailTemplatesTab';
 import { formatDateTime } from '@/lib/utils';
 
-type Tab = 'saml' | 'teams' | 'azdo' | 'feeds' | 'ticketing' | 'notifications' | 'audit';
+type Tab = 'saml' | 'projects' | 'teams' | 'azdo' | 'feeds' | 'acs' | 'ticketing' | 'notifications' | 'audit';
 
 export function AdminSettingsPage() {
   const [tab, setTab] = useState<Tab>('saml');
@@ -42,10 +51,15 @@ export function AdminSettingsPage() {
   const [autoRules, setAutoRules] = useState<AutoTicketRule[]>([]);
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [users, setUsers] = useState<UserRecord[]>([]);
+  const [acsSettings, setAcsSettings] = useState<AcsEmailSettings | null>(null);
+  const [emailTemplates, setEmailTemplates] = useState<EmailTemplate[]>([]);
+  const [emailLogs, setEmailLogs] = useState<EmailDispatchLog[]>([]);
 
   // Form states
   const [newMapping, setNewMapping] = useState({ entraGroupId: '', groupDisplayName: '', role: 'TeamMember', teamId: '' });
-  const [newTeam, setNewTeam] = useState({ name: '', description: '', entraGroupId: '' });
+  const [newTeam, setNewTeam] = useState({ name: '', description: '', entraGroupId: '', notificationEmails: '' });
   const [newOrg, setNewOrg] = useState({
     name: '', organizationUrl: 'https://dev.azure.com/', authType: 'Pat', secret: '',
     tenantId: '', clientId: '', includeProjectsFilter: '', excludeProjectsFilter: '',
@@ -69,7 +83,7 @@ export function AdminSettingsPage() {
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [s, m, t, o, f, c, ar, ch, al] = await Promise.all([
+      const [s, m, t, o, f, c, ar, ch, al, prj, usrs, acs, tpls, elogs] = await Promise.all([
         api.getSamlSettings(),
         api.listGroupMappings(),
         api.listTeams(),
@@ -79,6 +93,11 @@ export function AdminSettingsPage() {
         api.listAutoTicketRules(),
         api.listNotificationChannels(),
         api.listAuditLogs(),
+        api.listAdminProjects(),
+        api.listUsers(),
+        api.getAcsEmailSettings(),
+        api.listEmailTemplates(),
+        api.listEmailLogs(),
       ]);
       setSaml(s);
       setMappings(m);
@@ -89,6 +108,11 @@ export function AdminSettingsPage() {
       setAutoRules(ar);
       setChannels(ch);
       setAuditLogs(al);
+      setProjects(prj);
+      setUsers(usrs);
+      setAcsSettings(acs);
+      setEmailTemplates(tpls);
+      setEmailLogs(elogs);
     } finally {
       setLoading(false);
     }
@@ -112,11 +136,13 @@ export function AdminSettingsPage() {
 
   const tabs: { key: Tab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { key: 'saml', label: 'Entra ID SAML & Roles', icon: Shield },
+    { key: 'projects', label: 'Project Access Isolation', icon: FolderLock },
+    { key: 'acs', label: 'ACS Email & Templates', icon: Mail },
     { key: 'teams', label: 'Teams & SLAs', icon: Users },
     { key: 'azdo', label: 'Azure DevOps Orgs', icon: GitBranch },
     { key: 'feeds', label: 'Threat-Intel Feeds', icon: Radio },
     { key: 'ticketing', label: 'ServiceNow & Jira', icon: Ticket },
-    { key: 'notifications', label: 'Notifications', icon: Bell },
+    { key: 'notifications', label: 'Webhooks & Chat', icon: Bell },
     { key: 'audit', label: 'Audit Log', icon: History },
   ];
 
@@ -303,6 +329,33 @@ export function AdminSettingsPage() {
         </div>
       )}
 
+      {/* Project-Level Isolation */}
+      {tab === 'projects' && (
+        <ProjectAccessTab
+          projects={projects}
+          users={users}
+          teams={teams}
+          groupMappings={mappings}
+          onChanged={async (msg) => {
+            notify(msg);
+            await loadAll();
+          }}
+        />
+      )}
+
+      {/* Azure Communication Services Email & Custom Themed Templates */}
+      {tab === 'acs' && acsSettings && (
+        <AcsEmailTemplatesTab
+          acs={acsSettings}
+          templates={emailTemplates}
+          logs={emailLogs}
+          onChanged={async (msg) => {
+            notify(msg);
+            await loadAll();
+          }}
+        />
+      )}
+
       {/* Teams */}
       {tab === 'teams' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -315,6 +368,7 @@ export function AdminSettingsPage() {
                   <div className="text-slate-400">{t.description}</div>
                   <div className="mt-1 text-[11px] text-slate-500">
                     SLAs: KEV {t.defaultSlaKevDays}d · Crit {t.defaultSlaCriticalDays}d · High {t.defaultSlaHighDays}d
+                    {t.notificationEmails && <span className="ml-2 text-cyan-400">Emails: {t.notificationEmails}</span>}
                   </div>
                 </div>
                 <button
@@ -331,6 +385,7 @@ export function AdminSettingsPage() {
             <Input placeholder="Team Name" value={newTeam.name} onChange={(e) => setNewTeam({ ...newTeam, name: e.target.value })} />
             <Input placeholder="Description" value={newTeam.description} onChange={(e) => setNewTeam({ ...newTeam, description: e.target.value })} />
             <Input placeholder="Entra Group Object ID (optional)" value={newTeam.entraGroupId} onChange={(e) => setNewTeam({ ...newTeam, entraGroupId: e.target.value })} />
+            <Input placeholder="Reminder / Escalation Emails (comma-separated, e.g. lead@yumait.au)" value={newTeam.notificationEmails} onChange={(e) => setNewTeam({ ...newTeam, notificationEmails: e.target.value })} />
             <Button
               size="sm"
               onClick={async () => {
@@ -338,8 +393,9 @@ export function AdminSettingsPage() {
                   name: newTeam.name,
                   description: newTeam.description,
                   entraGroupId: newTeam.entraGroupId || null,
+                  notificationEmails: newTeam.notificationEmails,
                 });
-                setNewTeam({ name: '', description: '', entraGroupId: '' });
+                setNewTeam({ name: '', description: '', entraGroupId: '', notificationEmails: '' });
                 notify('Team created.');
                 await loadAll();
               }}

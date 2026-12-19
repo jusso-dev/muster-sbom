@@ -219,6 +219,7 @@ public sealed class PeriodicSyncWorkerService(
     ThreatIntelEnrichmentService threatIntelService,
     TicketingService ticketingService,
     INotificationDispatcher notifications,
+    EmailEscalationService emailEscalation,
     IOptions<WorkerOptions> workerOptions,
     ILogger<PeriodicSyncWorkerService> logger) : BackgroundService
 {
@@ -250,6 +251,7 @@ public sealed class PeriodicSyncWorkerService(
                 {
                     _lastSlaCheck = now;
                     await CheckApproachingOrBreachedSlasAsync(stoppingToken);
+                    await emailEscalation.RunAutomatedNaggingCycleAsync(stoppingToken);
                 }
 
                 await store.PurgeExpiredSessionsAsync(stoppingToken);

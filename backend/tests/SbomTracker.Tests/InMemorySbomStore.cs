@@ -36,6 +36,10 @@ public sealed class InMemorySbomStore : ISbomStore
     private readonly ConcurrentDictionary<Guid, LinkedTicketRecord> _tickets = new();
     private readonly ConcurrentDictionary<Guid, AutoTicketRuleRecord> _autoRules = new();
     private readonly ConcurrentDictionary<Guid, NotificationChannelRecord> _channels = new();
+    private readonly ConcurrentDictionary<Guid, ProjectAccessGrantRecord> _projectGrants = new();
+    private AcsEmailSettingsRecord _acs = new("", "", "", "Muster Security", false, true, 24, false, 12, "", DateTimeOffset.UtcNow);
+    private readonly ConcurrentDictionary<string, EmailTemplateRecord> _templates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentBag<EmailDispatchLogRecord> _emailLogs = [];
     private long _seq;
 
     public InMemorySbomStore()
@@ -221,4 +225,28 @@ public sealed class InMemorySbomStore : ISbomStore
     public Task<IReadOnlyList<NotificationChannelRecord>> ListNotificationChannelsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<NotificationChannelRecord>>(_channels.Values.ToList());
     public Task<NotificationChannelRecord> UpsertNotificationChannelAsync(NotificationChannelRecord channel, CancellationToken ct = default) { _channels[channel.Id] = channel; return Task.FromResult(channel); }
     public Task DeleteNotificationChannelAsync(Guid id, CancellationToken ct = default) { _channels.TryRemove(id, out _); return Task.CompletedTask; }
+
+    public Task<IReadOnlyList<ProjectAccessGrantRecord>> ListProjectAccessGrantsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<ProjectAccessGrantRecord>>(_projectGrants.Values.ToList());
+    public Task<ProjectAccessGrantRecord> CreateProjectAccessGrantAsync(ProjectAccessGrantRecord grant, CancellationToken ct = default) { _projectGrants[grant.Id] = grant; return Task.FromResult(grant); }
+    public Task DeleteProjectAccessGrantAsync(Guid id, CancellationToken ct = default) { _projectGrants.TryRemove(id, out _); return Task.CompletedTask; }
+
+    public Task<AcsEmailSettingsRecord> GetAcsEmailSettingsAsync(CancellationToken ct = default) => Task.FromResult(_acs);
+    public Task<AcsEmailSettingsRecord> SaveAcsEmailSettingsAsync(AcsEmailSettingsRecord settings, CancellationToken ct = default) { _acs = settings; return Task.FromResult(settings); }
+    public Task<IReadOnlyList<EmailTemplateRecord>> ListEmailTemplatesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<EmailTemplateRecord>>(_templates.Values.ToList());
+    public Task<EmailTemplateRecord?> GetEmailTemplateBySlugAsync(string slug, CancellationToken ct = default) => Task.FromResult(_templates.GetValueOrDefault(slug));
+    public Task<EmailTemplateRecord> UpsertEmailTemplateAsync(EmailTemplateRecord template, CancellationToken ct = default) { _templates[template.Slug] = template; return Task.FromResult(template); }
+    public Task DeleteEmailTemplateAsync(Guid id, CancellationToken ct = default)
+    {
+        var hit = _templates.Values.FirstOrDefault(t => t.Id == id);
+        if (hit is not null) _templates.TryRemove(hit.Slug, out _);
+        return Task.CompletedTask;
+    }
+    public Task<EmailDispatchLogRecord> AddEmailDispatchLogAsync(EmailDispatchLogRecord log, CancellationToken ct = default)
+    {
+        var created = log with { Id = Interlocked.Increment(ref _seq), SentAt = DateTimeOffset.UtcNow };
+        _emailLogs.Add(created);
+        return Task.FromResult(created);
+    }
+    public Task<IReadOnlyList<EmailDispatchLogRecord>> ListEmailDispatchLogsAsync(string? entityType = null, string? entityId = null, int limit = 100, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<EmailDispatchLogRecord>>(_emailLogs.Where(l => entityType is null || (l.EntityType == entityType && l.EntityId == entityId)).OrderByDescending(l => l.SentAt).Take(limit).ToList());
 }

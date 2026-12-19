@@ -286,7 +286,7 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
         cmd.CommandText = """
             SELECT id, name, slug, description, entra_group_id, default_sla_kev_days,
                    default_sla_critical_days, default_sla_high_days, default_sla_medium_days,
-                   default_sla_low_days, created_at, updated_at
+                   default_sla_low_days, created_at, updated_at, notification_emails
             FROM teams ORDER BY name
             """;
         await using var r = await cmd.ExecuteReaderAsync(ct);
@@ -301,7 +301,7 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
         cmd.CommandText = """
             SELECT id, name, slug, description, entra_group_id, default_sla_kev_days,
                    default_sla_critical_days, default_sla_high_days, default_sla_medium_days,
-                   default_sla_low_days, created_at, updated_at
+                   default_sla_low_days, created_at, updated_at, notification_emails
             FROM teams WHERE id = @id
             """;
         cmd.Parameters.AddWithValue("id", id);
@@ -316,8 +316,8 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
         var id = team.Id == Guid.Empty ? Guid.NewGuid() : team.Id;
         cmd.CommandText = """
             INSERT INTO teams (id, name, slug, description, entra_group_id, default_sla_kev_days,
-                default_sla_critical_days, default_sla_high_days, default_sla_medium_days, default_sla_low_days, updated_at)
-            VALUES (@id, @name, @slug, @desc, @egid, @kev, @crit, @high, @med, @low, NOW())
+                default_sla_critical_days, default_sla_high_days, default_sla_medium_days, default_sla_low_days, notification_emails, updated_at)
+            VALUES (@id, @name, @slug, @desc, @egid, @kev, @crit, @high, @med, @low, @emails, NOW())
             ON CONFLICT (id) DO UPDATE SET
                 name = EXCLUDED.name,
                 slug = EXCLUDED.slug,
@@ -328,10 +328,11 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
                 default_sla_high_days = EXCLUDED.default_sla_high_days,
                 default_sla_medium_days = EXCLUDED.default_sla_medium_days,
                 default_sla_low_days = EXCLUDED.default_sla_low_days,
+                notification_emails = EXCLUDED.notification_emails,
                 updated_at = NOW()
             RETURNING id, name, slug, description, entra_group_id, default_sla_kev_days,
                       default_sla_critical_days, default_sla_high_days, default_sla_medium_days,
-                      default_sla_low_days, created_at, updated_at
+                      default_sla_low_days, created_at, updated_at, notification_emails
             """;
         cmd.Parameters.AddWithValue("id", id);
         cmd.Parameters.AddWithValue("name", team.Name);
@@ -343,6 +344,7 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
         cmd.Parameters.AddWithValue("high", team.DefaultSlaHighDays);
         cmd.Parameters.AddWithValue("med", team.DefaultSlaMediumDays);
         cmd.Parameters.AddWithValue("low", team.DefaultSlaLowDays);
+        cmd.Parameters.AddWithValue("emails", team.NotificationEmails ?? "");
         await using var r = await cmd.ExecuteReaderAsync(ct);
         await r.ReadAsync(ct);
         return ReadTeam(r);
@@ -381,5 +383,6 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
         r.GetGuid(0), r.GetString(1), r.GetString(2), r.GetString(3),
         r.IsDBNull(4) ? null : r.GetString(4),
         r.GetInt32(5), r.GetInt32(6), r.GetInt32(7), r.GetInt32(8), r.GetInt32(9),
-        r.GetFieldValue<DateTimeOffset>(10), r.GetFieldValue<DateTimeOffset>(11));
+        r.GetFieldValue<DateTimeOffset>(10), r.GetFieldValue<DateTimeOffset>(11),
+        r.IsDBNull(12) ? "" : r.GetString(12));
 }

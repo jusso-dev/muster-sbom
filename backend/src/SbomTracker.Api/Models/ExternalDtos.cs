@@ -523,3 +523,35 @@ public sealed class SmtpConfig
     [JsonPropertyName("fromAddress")] public string FromAddress { get; set; } = "sbom-tracker@local";
     [JsonPropertyName("toAddresses")] public List<string> ToAddresses { get; set; } = [];
 }
+
+// Azure Communication Services Email REST API (2023-03-31)
+public sealed class AcsSendEmailRequest
+{
+    [JsonPropertyName("senderAddress")] public string SenderAddress { get; set; } = string.Empty;
+    [JsonPropertyName("content")] public AcsEmailContent Content { get; set; } = new();
+    [JsonPropertyName("recipients")] public AcsEmailRecipients Recipients { get; set; } = new();
+}
+
+public sealed class AcsEmailContent
+{
+    [JsonPropertyName("subject")] public string Subject { get; set; } = string.Empty;
+    [JsonPropertyName("plainText")] public string PlainText { get; set; } = string.Empty;
+    [JsonPropertyName("html")] public string Html { get; set; } = string.Empty;
+}
+
+public sealed class AcsEmailRecipients
+{
+    [JsonPropertyName("to")] public List<AcsEmailAddress> To { get; set; } = [];
+}
+
+public sealed class AcsEmailAddress
+{
+    [JsonPropertyName("address")] public string Address { get; set; } = string.Empty;
+    [JsonPropertyName("displayName")] public string? DisplayName { get; set; }
+}
+
+public sealed class AcsSendEmailResponse
+{
+    [JsonPropertyName("id")] public string? Id { get; set; }
+    [JsonPropertyName("status")] public string? Status { get; set; }
+}

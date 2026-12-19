@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using SbomTracker.Api.Database.Repositories;
 using SbomTracker.Api.Models;
 using SbomTracker.Api.Security;
+using SbomTracker.Api.Services.Notifications;
 using SbomTracker.Api.Services.ThreatIntel;
 using SbomTracker.Api.Services.Workers;
 
@@ -45,9 +46,33 @@ public static class AdminEndpoints
             var created = await store.UpsertTeamAsync(new TeamRecord(
                 Guid.NewGuid(), req.Name.Trim(), slug, req.Description ?? "", req.EntraGroupId,
                 req.DefaultSlaKevDays, req.DefaultSlaCriticalDays, req.DefaultSlaHighDays,
-                req.DefaultSlaMediumDays, req.DefaultSlaLowDays, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow), ct);
+                req.DefaultSlaMediumDays, req.DefaultSlaLowDays, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow,
+                req.NotificationEmails ?? ""), ct);
             await store.AddAuditLogAsync(user.UserId, user.Email, "TeamCreated", "Team", created.Id.ToString(), $"{{\"name\":\"{created.Name}\"}}", ct);
             return Results.Ok(created);
+        }).RequireRoles(AppRoles.SecurityAdmin);
+
+        admin.MapPut("/teams/{id:guid}", async (Guid id, CreateTeamRequest req, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        {
+            var user = ctx.GetCurrentUser()!;
+            var existing = await store.GetTeamByIdAsync(id, ct);
+            if (existing is null) return Results.NotFound(new ApiErrorResponse("Team not found."));
+            var slug = Regex.Replace(req.Name.Trim().ToLowerInvariant(), @"[^a-z0-9]+", "-").Trim('-');
+            var saved = await store.UpsertTeamAsync(existing with
+            {
+                Name = req.Name.Trim(),
+                Slug = slug,
+                Description = req.Description ?? "",
+                EntraGroupId = req.EntraGroupId,
+                DefaultSlaKevDays = req.DefaultSlaKevDays,
+                DefaultSlaCriticalDays = req.DefaultSlaCriticalDays,
+                DefaultSlaHighDays = req.DefaultSlaHighDays,
+                DefaultSlaMediumDays = req.DefaultSlaMediumDays,
+                DefaultSlaLowDays = req.DefaultSlaLowDays,
+                NotificationEmails = req.NotificationEmails ?? existing.NotificationEmails
+            }, ct);
+            await store.AddAuditLogAsync(user.UserId, user.Email, "TeamUpdated", "Team", saved.Id.ToString(), "{}", ct);
+            return Results.Ok(saved);
         }).RequireRoles(AppRoles.SecurityAdmin);
 
         admin.MapDelete("/teams/{id:guid}", async (Guid id, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
@@ -257,6 +282,175 @@ public static class AdminEndpoints
             await store.DeleteNotificationChannelAsync(id, ct);
             return Results.Ok(new OperationStatusResponse("Deleted", "Notification channel deleted.", id));
         }).RequireRoles(AppRoles.SecurityAdmin);
+
+        // =====================================================================
+        // Project-Level Access Isolation (Assign Users / Entra Groups / Teams)
+        // =====================================================================
+        admin.MapGet("/projects", async (ISbomStore store, CancellationToken ct) =>
+        {
+            var orgs = (await store.ListAzureDevOpsOrgsAsync(ct)).ToDictionary(o => o.Id, o => o.Name);
+            var repos = await store.ListRepositoriesAsync(ct);
+            var findings = await store.ListFindingsAsync(ct);
+            var openByRepo = findings.Where(f => !FindingStatuses.IsClosed(f.Status)).GroupBy(f => f.RepositoryId).ToDictionary(g => g.Key, g => g.Count());
+            var grants = await store.ListProjectAccessGrantsAsync(ct);
+
+            var projects = repos
+                .GroupBy(r => (r.OrgId, ProjectName: r.ProjectName))
+                .OrderBy(g => g.Key.ProjectName)
+                .Select(g =>
+                {
+                    var pGrants = grants.Where(gr => gr.OrgId == g.Key.OrgId && gr.ProjectName.Equals(g.Key.ProjectName, StringComparison.OrdinalIgnoreCase)).ToList();
+                    var openCount = g.Sum(r => openByRepo.GetValueOrDefault(r.Id));
+                    return new ProjectSummaryDto(
+                        g.Key.OrgId,
+                        orgs.GetValueOrDefault(g.Key.OrgId, "Unknown Org"),
+                        g.Key.ProjectName,
+                        g.Count(),
+                        openCount,
+                        pGrants.Count,
+                        pGrants);
+                })
+                .ToList();
+
+            return Results.Ok(projects);
+        }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
+
+        admin.MapPost("/project-grants", async (CreateProjectAccessGrantRequest req, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        {
+            var user = ctx.GetCurrentUser()!;
+            if (req.PrincipalType is not ("User" or "EntraGroup" or "Team"))
+                return Results.BadRequest(new ApiErrorResponse("PrincipalType must be User, EntraGroup, or Team."));
+            if (req.AccessLevel is not ("Lead" or "Contributor" or "ReadOnly"))
+                return Results.BadRequest(new ApiErrorResponse("AccessLevel must be Lead, Contributor, or ReadOnly."));
+            if (string.IsNullOrWhiteSpace(req.ProjectName) || string.IsNullOrWhiteSpace(req.PrincipalId))
+                return Results.BadRequest(new ApiErrorResponse("ProjectName and PrincipalId are required."));
+
+            var created = await store.CreateProjectAccessGrantAsync(new ProjectAccessGrantRecord(
+                Guid.NewGuid(), req.OrgId, req.ProjectName.Trim(), req.PrincipalType, req.PrincipalId.Trim(),
+                string.IsNullOrWhiteSpace(req.PrincipalDisplayName) ? req.PrincipalId.Trim() : req.PrincipalDisplayName.Trim(),
+                req.AccessLevel, user.Email, DateTimeOffset.UtcNow), ct);
+            await store.AddAuditLogAsync(user.UserId, user.Email, "ProjectAccessGranted", "Project", req.ProjectName,
+                $"{{\"principalType\":\"{req.PrincipalType}\",\"principalId\":\"{req.PrincipalId}\",\"level\":\"{req.AccessLevel}\"}}", ct);
+            return Results.Ok(created);
+        }).RequireRoles(AppRoles.SecurityAdmin);
+
+        admin.MapDelete("/project-grants/{id:guid}", async (Guid id, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        {
+            var user = ctx.GetCurrentUser()!;
+            await store.DeleteProjectAccessGrantAsync(id, ct);
+            await store.AddAuditLogAsync(user.UserId, user.Email, "ProjectAccessRevoked", "ProjectGrant", id.ToString(), "{}", ct);
+            return Results.Ok(new OperationStatusResponse("Deleted", "Project access grant removed.", id));
+        }).RequireRoles(AppRoles.SecurityAdmin);
+
+        // =====================================================================
+        // Azure Communication Services Email & Custom Themed Templates
+        // =====================================================================
+        admin.MapGet("/acs-email", async (ISbomStore store, CancellationToken ct) =>
+        {
+            var s = await store.GetAcsEmailSettingsAsync(ct);
+            return Results.Ok(new AcsEmailSettingsDto(
+                s.EndpointUrl, !string.IsNullOrWhiteSpace(s.AccessKeyEncrypted), s.SenderAddress,
+                s.SenderDisplayName, s.IsEnabled, s.NagEnabled, s.NagIntervalHours,
+                s.NagOverdueOnly, s.NagKevIntervalHours, s.DefaultEscalationEmails, s.UpdatedAt));
+        }).RequireRoles(AppRoles.SecurityAdmin);
+
+        admin.MapPut("/acs-email", async (UpdateAcsEmailSettingsRequest req, HttpContext ctx, ISbomStore store, ISecretProtector protector, CancellationToken ct) =>
+        {
+            var user = ctx.GetCurrentUser()!;
+            var existing = await store.GetAcsEmailSettingsAsync(ct);
+
+            var endpoint = req.EndpointUrl?.Trim() ?? existing.EndpointUrl;
+            var rawKey = req.AccessKey?.Trim();
+            if (!string.IsNullOrWhiteSpace(req.ConnectionString))
+            {
+                var (parsedEp, parsedKey) = AzureCommunicationEmailClient.ParseConnectionString(req.ConnectionString);
+                if (!string.IsNullOrWhiteSpace(parsedEp)) endpoint = parsedEp;
+                if (!string.IsNullOrWhiteSpace(parsedKey)) rawKey = parsedKey;
+            }
+
+            var encKey = !string.IsNullOrWhiteSpace(rawKey)
+                ? await protector.ProtectAsync(rawKey, ct)
+                : existing.AccessKeyEncrypted;
+
+            var saved = await store.SaveAcsEmailSettingsAsync(new AcsEmailSettingsRecord(
+                endpoint, encKey, req.SenderAddress.Trim(),
+                string.IsNullOrWhiteSpace(req.SenderDisplayName) ? "Muster Security" : req.SenderDisplayName.Trim(),
+                req.IsEnabled, req.NagEnabled, Math.Max(1, req.NagIntervalHours),
+                req.NagOverdueOnly, Math.Max(1, req.NagKevIntervalHours),
+                req.DefaultEscalationEmails?.Trim() ?? "", DateTimeOffset.UtcNow), ct);
+            await store.AddAuditLogAsync(user.UserId, user.Email, "AcsEmailSettingsUpdated", "AcsEmail", "1", "{}", ct);
+
+            return Results.Ok(new AcsEmailSettingsDto(
+                saved.EndpointUrl, !string.IsNullOrWhiteSpace(saved.AccessKeyEncrypted), saved.SenderAddress,
+                saved.SenderDisplayName, saved.IsEnabled, saved.NagEnabled, saved.NagIntervalHours,
+                saved.NagOverdueOnly, saved.NagKevIntervalHours, saved.DefaultEscalationEmails, saved.UpdatedAt));
+        }).RequireRoles(AppRoles.SecurityAdmin);
+
+        admin.MapGet("/email-templates", async (ISbomStore store, CancellationToken ct) =>
+            Results.Ok(await store.ListEmailTemplatesAsync(ct)))
+            .RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
+
+        admin.MapPost("/email-templates", async (UpsertEmailTemplateRequest req, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        {
+            var user = ctx.GetCurrentUser()!;
+            if (string.IsNullOrWhiteSpace(req.Name) || string.IsNullOrWhiteSpace(req.SubjectTemplate))
+                return Results.BadRequest(new ApiErrorResponse("Template name and subjectTemplate are required."));
+            var slug = string.IsNullOrWhiteSpace(req.Slug)
+                ? Regex.Replace(req.Name.Trim().ToLowerInvariant(), @"[^a-z0-9]+", "-").Trim('-')
+                : Regex.Replace(req.Slug.Trim().ToLowerInvariant(), @"[^a-z0-9-]+", "-").Trim('-');
+            var saved = await store.UpsertEmailTemplateAsync(new EmailTemplateRecord(
+                req.Id ?? Guid.NewGuid(), slug, req.Name.Trim(),
+                string.IsNullOrWhiteSpace(req.EventType) ? "Custom" : req.EventType,
+                req.SubjectTemplate, req.HeaderTitle ?? "Muster Security Notice",
+                req.BodyHtmlTemplate, req.FooterText ?? "Sent by Muster",
+                req.PrimaryColor ?? "#4F46E5", req.AccentColor ?? "#22D3EE",
+                req.BackgroundColor ?? "#0F172A", req.LogoUrl ?? "",
+                req.Tone ?? "Firm", req.IsDefault, DateTimeOffset.UtcNow), ct);
+            await store.AddAuditLogAsync(user.UserId, user.Email, "EmailTemplateSaved", "EmailTemplate", saved.Slug, "{}", ct);
+            return Results.Ok(saved);
+        }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
+
+        admin.MapDelete("/email-templates/{id:guid}", async (Guid id, ISbomStore store, CancellationToken ct) =>
+        {
+            await store.DeleteEmailTemplateAsync(id, ct);
+            return Results.Ok(new OperationStatusResponse("Deleted", "Email template deleted.", id));
+        }).RequireRoles(AppRoles.SecurityAdmin);
+
+        admin.MapPost("/email-templates/preview", (EmailTemplatePreviewRequest req) =>
+        {
+            var sampleTemplate = new EmailTemplateRecord(
+                Guid.Empty, "preview", "Preview", "SlaNag",
+                req.SubjectTemplate, req.HeaderTitle, req.BodyHtmlTemplate, req.FooterText,
+                req.PrimaryColor, req.AccentColor, req.BackgroundColor, req.LogoUrl, req.Tone, false, DateTimeOffset.UtcNow);
+            var sampleFindings = new List<VulnerabilityFindingRecord>
+            {
+                new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), null, "CVE-2026-48710", "GHSA-demo",
+                    "Starlette RCE", "", "pkg:pypi/starlette@0.37.2", "starlette", "0.37.2", "pypi", "1.0.1", true,
+                    SeverityLevels.Critical, 9.8, 0.74, 0.99, true, null, DateOnly.FromDateTime(DateTime.UtcNow.AddDays(3)), true,
+                    true, null, false, null, 92, FindingStatuses.Assigned, null, null, DateTimeOffset.UtcNow.AddDays(-2),
+                    null, null, null, DateTimeOffset.UtcNow.AddDays(-9), DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)
+            };
+            var vars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["team_name"] = "Platform Engineering",
+                ["project_name"] = "CorePlatform",
+                ["repo_name"] = "edge-api-gateway",
+                ["report_title"] = "Q4 Edge Gateway SBOM Remediation",
+                ["open_count"] = "12",
+                ["kev_count"] = "1",
+                ["overdue_count"] = "3",
+                ["sla_due"] = DateTimeOffset.UtcNow.AddDays(3).ToString("yyyy-MM-dd"),
+                ["mttr_display"] = "18.4h",
+                ["nag_count"] = "2",
+                ["portal_url"] = "https://muster.example.com/reports"
+            };
+            var (subj, html, _) = EmailTemplateRenderer.Render(sampleTemplate, vars, sampleFindings);
+            return Results.Ok(new EmailTemplatePreviewResponse(subj, html));
+        }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
+
+        admin.MapGet("/email-logs", async (ISbomStore store, CancellationToken ct) =>
+            Results.Ok(await store.ListEmailDispatchLogsAsync(limit: 100, ct: ct)))
+            .RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
 
         // Audit Logs
         admin.MapGet("/audit-logs", async (ISbomStore store, CancellationToken ct) =>

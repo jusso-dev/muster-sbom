@@ -47,17 +47,33 @@ public sealed record DashboardSummaryResponse(
     int CveNowHits,
     int OverdueFindings,
     int OpenReports,
+    double? OverallMttrHours,
+    double? CriticalMttrHours,
+    double? HighMttrHours,
+    double? KevMttrHours,
+    double AvgOpenAgeHours,
+    int RemediatedCount,
+    int RemediatedLast30Days,
+    double RemediationRatePercent,
+    IReadOnlyList<AgingBucketDto> OutstandingByAge,
     IReadOnlyList<TeamSlaSummaryDto> TeamSlaCompliance,
     IReadOnlyList<ScanJobSummaryDto> RecentScans,
     IReadOnlyList<EcosystemCountDto> EcosystemBreakdown);
+
+public sealed record AgingBucketDto(string Bucket, int Count);
 
 public sealed record TeamSlaSummaryDto(
     Guid TeamId,
     string TeamName,
     int OpenFindings,
+    int CriticalOpen,
+    int KevOpen,
     int OverdueFindings,
     int ResolvedFindings,
-    double SlaCompliancePercent);
+    double? MttrHours,
+    double AvgOpenAgeHours,
+    double SlaCompliancePercent,
+    string NotificationEmails);
 
 public sealed record EcosystemCountDto(string Ecosystem, int ComponentCount);
 
@@ -304,7 +320,8 @@ public sealed record CreateTeamRequest(
     int DefaultSlaCriticalDays = 14,
     int DefaultSlaHighDays = 30,
     int DefaultSlaMediumDays = 60,
-    int DefaultSlaLowDays = 90);
+    int DefaultSlaLowDays = 90,
+    string? NotificationEmails = null);
 
 public sealed record AzureDevOpsOrgDto(
     Guid Id,
@@ -432,3 +449,91 @@ public sealed record UpsertNotificationChannelRequest(
 
 public sealed record ApiErrorResponse(string Error, string? Details = null);
 public sealed record OperationStatusResponse(string Status, string Message, Guid? Id = null);
+
+// =============================================================================
+// Project Access Isolation DTOs
+// =============================================================================
+
+public sealed record ProjectSummaryDto(
+    Guid OrgId,
+    string OrgName,
+    string ProjectName,
+    int RepositoryCount,
+    int OpenFindingsCount,
+    int GrantCount,
+    IReadOnlyList<ProjectAccessGrantRecord> Grants);
+
+public sealed record CreateProjectAccessGrantRequest(
+    Guid OrgId,
+    string ProjectName,
+    string PrincipalType,
+    string PrincipalId,
+    string PrincipalDisplayName,
+    string AccessLevel);
+
+// =============================================================================
+// Azure Communication Services Email & Custom Templates DTOs
+// =============================================================================
+
+public sealed record AcsEmailSettingsDto(
+    string EndpointUrl,
+    bool HasAccessKey,
+    string SenderAddress,
+    string SenderDisplayName,
+    bool IsEnabled,
+    bool NagEnabled,
+    int NagIntervalHours,
+    bool NagOverdueOnly,
+    int NagKevIntervalHours,
+    string DefaultEscalationEmails,
+    DateTimeOffset UpdatedAt);
+
+public sealed record UpdateAcsEmailSettingsRequest(
+    string? ConnectionString,
+    string? EndpointUrl,
+    string? AccessKey,
+    string SenderAddress,
+    string SenderDisplayName,
+    bool IsEnabled,
+    bool NagEnabled,
+    int NagIntervalHours,
+    bool NagOverdueOnly,
+    int NagKevIntervalHours,
+    string DefaultEscalationEmails);
+
+public sealed record UpsertEmailTemplateRequest(
+    Guid? Id,
+    string Slug,
+    string Name,
+    string EventType,
+    string SubjectTemplate,
+    string HeaderTitle,
+    string BodyHtmlTemplate,
+    string FooterText,
+    string PrimaryColor,
+    string AccentColor,
+    string BackgroundColor,
+    string LogoUrl,
+    string Tone,
+    bool IsDefault);
+
+public sealed record EmailTemplatePreviewRequest(
+    string SubjectTemplate,
+    string HeaderTitle,
+    string BodyHtmlTemplate,
+    string FooterText,
+    string PrimaryColor,
+    string AccentColor,
+    string BackgroundColor,
+    string LogoUrl,
+    string Tone);
+
+public sealed record EmailTemplatePreviewResponse(string RenderedSubject, string RenderedHtml);
+
+public sealed record SendEmailNudgeRequest(
+    Guid? TeamId,
+    Guid? ReportId,
+    Guid? FindingId,
+    string? TemplateSlug,
+    string? OverrideRecipients,
+    string? CustomNote);

@@ -99,7 +99,8 @@ public sealed record TeamRecord(
     int DefaultSlaMediumDays,
     int DefaultSlaLowDays,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    string NotificationEmails = "");
 
 public sealed record UserRecord(
     Guid Id,
@@ -318,7 +319,8 @@ public sealed record VulnerabilityFindingRecord(
     DateTimeOffset? RiskExpiresAt,
     DateTimeOffset FirstSeenAt,
     DateTimeOffset LastSeenAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    DateTimeOffset? ResolvedAt = null);
 
 public sealed record SbomReportRecord(
     Guid Id,
@@ -406,3 +408,58 @@ public sealed record NotificationChannelRecord(
     bool NotifyOnSlaBreach,
     bool IsEnabled,
     DateTimeOffset CreatedAt);
+
+public sealed record ProjectAccessGrantRecord(
+    Guid Id,
+    Guid OrgId,
+    string ProjectName,
+    string PrincipalType, // User | EntraGroup | Team
+    string PrincipalId,
+    string PrincipalDisplayName,
+    string AccessLevel,   // Lead | Contributor | ReadOnly
+    string CreatedBy,
+    DateTimeOffset CreatedAt);
+
+public sealed record AcsEmailSettingsRecord(
+    string EndpointUrl,
+    string AccessKeyEncrypted,
+    string SenderAddress,
+    string SenderDisplayName,
+    bool IsEnabled,
+    bool NagEnabled,
+    int NagIntervalHours,
+    bool NagOverdueOnly,
+    int NagKevIntervalHours,
+    string DefaultEscalationEmails,
+    DateTimeOffset UpdatedAt);
+
+public sealed record EmailTemplateRecord(
+    Guid Id,
+    string Slug,
+    string Name,
+    string EventType,
+    string SubjectTemplate,
+    string HeaderTitle,
+    string BodyHtmlTemplate,
+    string FooterText,
+    string PrimaryColor,
+    string AccentColor,
+    string BackgroundColor,
+    string LogoUrl,
+    string Tone,
+    bool IsDefault,
+    DateTimeOffset UpdatedAt);
+
+public sealed record EmailDispatchLogRecord(
+    long Id,
+    string TemplateSlug,
+    string EventType,
+    string EntityType,
+    string EntityId,
+    string Recipients,
+    string Subject,
+    string Provider,
+    string? ExternalMessageId,
+    string Status,
+    string? ErrorMessage,
+    DateTimeOffset SentAt);

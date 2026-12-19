@@ -59,6 +59,7 @@ public sealed class ApiIntegrationAndRbacTests
         builder.Services.AddSingleton<Saml2Service>();
         builder.Services.AddSingleton<IEntraGroupOverageClient, EntraGroupOverageClient>();
         builder.Services.AddSingleton<AuthSessionService>();
+        builder.Services.AddSingleton<ProjectAccessResolver>();
         builder.Services.AddSingleton<AzureDevOpsClient>();
         builder.Services.AddSingleton<ISbomGenerator, BuiltInManifestSbomGenerator>();
         builder.Services.AddSingleton<LocalThreatIntelVulnerabilityScanner>();
@@ -69,6 +70,8 @@ public sealed class ApiIntegrationAndRbacTests
         builder.Services.AddSingleton<ITicketingIntegration, JiraTicketingIntegration>();
         builder.Services.AddSingleton<TicketingService>();
         builder.Services.AddSingleton<INotificationDispatcher, NotificationDispatcher>();
+        builder.Services.AddSingleton<AzureCommunicationEmailClient>();
+        builder.Services.AddSingleton<EmailEscalationService>();
         builder.Services.AddSingleton<ScanJobQueue>();
         builder.Services.AddSingleton<ScanWorkerService>();
         builder.Services.AddSingleton<PeriodicSyncWorkerService>();
@@ -204,6 +207,100 @@ public sealed class ApiIntegrationAndRbacTests
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             var text = await resp.Content.ReadAsStringAsync();
             Assert.NotEmpty(text);
+        }
+    }
+
+    [Fact]
+    public async Task ProjectIsolation_PreventsCrossProjectVisibility_AndDashboardComputesMttr()
+    {
+        var (app, client, store) = await CreateTestServerAsync();
+        await using var _ = app;
+
+        var adminToken = await SignInAsPersonaAsync(app, "security-admin");
+        var platformLeadToken = await SignInAsPersonaAsync(app, "platform-lead");
+        var paymentsMemberToken = await SignInAsPersonaAsync(app, "payments-member");
+
+        var repos = await store.ListRepositoriesAsync();
+        var coreRepo = repos.First(r => r.ProjectName == "CorePlatform");
+        var finRepo = repos.First(r => r.ProjectName == "FinTech");
+
+        // Admin isolates CorePlatform to Platform group and FinTech to Payments group
+        using (var req = new HttpRequestMessage(HttpMethod.Post, "/api/admin/project-grants"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+            req.Content = JsonContent.Create(
+                new CreateProjectAccessGrantRequest(coreRepo.OrgId, "CorePlatform", "EntraGroup", "00000000-0000-0000-0000-000000000010", "SG-Platform-Leads", "Lead"),
+                AppJsonSerializerContext.Default.CreateProjectAccessGrantRequest);
+            Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(req)).StatusCode);
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Post, "/api/admin/project-grants"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+            req.Content = JsonContent.Create(
+                new CreateProjectAccessGrantRequest(finRepo.OrgId, "FinTech", "EntraGroup", "00000000-0000-0000-0000-000000000020", "SG-Payments-Devs", "Contributor"),
+                AppJsonSerializerContext.Default.CreateProjectAccessGrantRequest);
+            Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(req)).StatusCode);
+        }
+
+        // Platform Lead sees ONLY CorePlatform and gets 403 on FinTech repo directly
+        using (var req = new HttpRequestMessage(HttpMethod.Get, "/api/repositories"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", platformLeadToken);
+            var resp = await client.SendAsync(req);
+            var list = await resp.Content.ReadFromJsonAsync(AppJsonSerializerContext.Default.ListRepositoryListItemDto);
+            Assert.Single(list!);
+            Assert.Equal("CorePlatform", list![0].ProjectName);
+        }
+        using (var req = new HttpRequestMessage(HttpMethod.Get, $"/api/repositories/{finRepo.Id}"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", platformLeadToken);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.SendAsync(req)).StatusCode);
+        }
+
+        // Payments Member sees ONLY FinTech and gets 403 on CorePlatform repo directly
+        using (var req = new HttpRequestMessage(HttpMethod.Get, $"/api/repositories/{coreRepo.Id}"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", paymentsMemberToken);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.SendAsync(req)).StatusCode);
+        }
+
+        // Resolve one finding so MTTR computes > 0 on /api/dashboard
+        var targetFinding = (await store.ListFindingsAsync()).First(f => f.RepositoryId == coreRepo.Id);
+        using (var req = new HttpRequestMessage(HttpMethod.Patch, $"/api/findings/{targetFinding.Id}"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+            req.Content = JsonContent.Create(
+                new UpdateFindingTriageRequest(FindingStatuses.Resolved, null, null, null, null, null),
+                AppJsonSerializerContext.Default.UpdateFindingTriageRequest);
+            Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(req)).StatusCode);
+        }
+
+        using (var req = new HttpRequestMessage(HttpMethod.Get, "/api/dashboard"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+            var resp = await client.SendAsync(req);
+            var dash = await resp.Content.ReadFromJsonAsync(AppJsonSerializerContext.Default.DashboardSummaryResponse);
+            Assert.NotNull(dash);
+            Assert.NotNull(dash!.OverallMttrHours);
+            Assert.True(dash.OverallMttrHours > 0);
+            Assert.True(dash.RemediatedCount >= 1);
+            Assert.Equal(4, dash.OutstandingByAge.Count);
+        }
+
+        // Email template live preview endpoint works
+        using (var req = new HttpRequestMessage(HttpMethod.Post, "/api/admin/email-templates/preview"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+            req.Content = JsonContent.Create(
+                new EmailTemplatePreviewRequest(
+                    "[Nudge #{{nag_count}}] {{team_name}}", "Custom Alert", "<p>{{open_count}} open</p>{{findings_table}}",
+                    "Footer", "#DC2626", "#F97316", "#0F172A", "", "Urgent"),
+                AppJsonSerializerContext.Default.EmailTemplatePreviewRequest);
+            var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var preview = await resp.Content.ReadFromJsonAsync(AppJsonSerializerContext.Default.EmailTemplatePreviewResponse);
+            Assert.Contains("Platform Engineering", preview!.RenderedSubject);
+            Assert.Contains("#DC2626", preview.RenderedHtml);
         }
     }
 }

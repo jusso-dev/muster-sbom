@@ -8,6 +8,7 @@ import {
   Ticket,
   ExternalLink,
   MessageSquare,
+  BellRing,
 } from 'lucide-react';
 import { api } from '@/api/client';
 import type { SbomReportDetail, SbomReportListItem, TicketingConnector } from '@/api/types';
@@ -189,16 +190,36 @@ export function AssignedReportsPage() {
                   </div>
 
                   {canManageTeam && (
-                    <Select
-                      className="w-40 text-xs"
-                      value={detail.summary.status}
-                      onChange={(e) => void handleReportStatus(e.target.value)}
-                    >
-                      <option value="Assigned">Assigned</option>
-                      <option value="InProgress">InProgress</option>
-                      <option value="Mitigated">Mitigated</option>
-                      <option value="Resolved">Resolved</option>
-                    </Select>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={async () => {
+                          const log = await api.sendEmailNudge({
+                            reportId: detail.summary.id,
+                            templateSlug: 'sla-nag-reminder',
+                          });
+                          setToast(
+                            log.status === 'Sent'
+                              ? `Reminder sent via ACS to ${log.recipients}`
+                              : `ACS Email ${log.status}: ${log.errorMessage ?? 'Not configured'}`
+                          );
+                        }}
+                      >
+                        <BellRing className="h-3.5 w-3.5 text-amber-400" />
+                        Nudge via Email
+                      </Button>
+                      <Select
+                        className="w-36 text-xs"
+                        value={detail.summary.status}
+                        onChange={(e) => void handleReportStatus(e.target.value)}
+                      >
+                        <option value="Assigned">Assigned</option>
+                        <option value="InProgress">InProgress</option>
+                        <option value="Mitigated">Mitigated</option>
+                        <option value="Resolved">Resolved</option>
+                      </Select>
+                    </div>
                   )}
                 </div>
 

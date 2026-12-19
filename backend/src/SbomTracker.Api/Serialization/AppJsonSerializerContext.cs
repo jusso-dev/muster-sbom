@@ -22,6 +22,7 @@ namespace SbomTracker.Api.Serialization;
 [JsonSerializable(typeof(CurrentUserResponse))]
 // Dashboard DTOs
 [JsonSerializable(typeof(DashboardSummaryResponse))]
+[JsonSerializable(typeof(AgingBucketDto))]
 [JsonSerializable(typeof(TeamSlaSummaryDto))]
 [JsonSerializable(typeof(EcosystemCountDto))]
 // Repositories, Scans & SBOMs
@@ -140,4 +141,25 @@ namespace SbomTracker.Api.Serialization;
 [JsonSerializable(typeof(KeyVaultKeyOperationResponse))]
 [JsonSerializable(typeof(EnvelopeCiphertext))]
 [JsonSerializable(typeof(SmtpConfig))]
+// Project Access & ACS Email Templates
+[JsonSerializable(typeof(ProjectAccessGrantRecord))]
+[JsonSerializable(typeof(List<ProjectAccessGrantRecord>))]
+[JsonSerializable(typeof(IReadOnlyList<ProjectAccessGrantRecord>))]
+[JsonSerializable(typeof(ProjectSummaryDto))]
+[JsonSerializable(typeof(List<ProjectSummaryDto>))]
+[JsonSerializable(typeof(CreateProjectAccessGrantRequest))]
+[JsonSerializable(typeof(AcsEmailSettingsDto))]
+[JsonSerializable(typeof(UpdateAcsEmailSettingsRequest))]
+[JsonSerializable(typeof(EmailTemplateRecord))]
+[JsonSerializable(typeof(List<EmailTemplateRecord>))]
+[JsonSerializable(typeof(IReadOnlyList<EmailTemplateRecord>))]
+[JsonSerializable(typeof(UpsertEmailTemplateRequest))]
+[JsonSerializable(typeof(EmailTemplatePreviewRequest))]
+[JsonSerializable(typeof(EmailTemplatePreviewResponse))]
+[JsonSerializable(typeof(EmailDispatchLogRecord))]
+[JsonSerializable(typeof(List<EmailDispatchLogRecord>))]
+[JsonSerializable(typeof(IReadOnlyList<EmailDispatchLogRecord>))]
+[JsonSerializable(typeof(SendEmailNudgeRequest))]
+[JsonSerializable(typeof(AcsSendEmailRequest))]
+[JsonSerializable(typeof(AcsSendEmailResponse))]
 public sealed partial class AppJsonSerializerContext : JsonSerializerContext;

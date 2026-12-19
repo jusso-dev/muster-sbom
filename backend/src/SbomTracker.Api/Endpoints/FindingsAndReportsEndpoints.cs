@@ -18,16 +18,17 @@ public static class FindingsAndReportsEndpoints
     {
         var api = app.MapGroup("/api").RequireAuthenticated();
 
-        // Filterable Findings Table
+        // Filterable Findings Table (strictly project-isolated)
         api.MapGet("/findings", async (
             string? search, string? severity, string? ecosystem, string? status,
             bool? kevOnly, bool? pwnWatchOnly, bool? cveNowOnly, double? minEpss,
             Guid? teamId, Guid? repositoryId, bool? hasTicket,
-            HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+            HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var repos = await store.ListRepositoriesAsync(ct);
-            var visibleRepoIds = InventoryEndpoints.FilterReposForUser(repos, user).Select(r => r.Id).ToHashSet();
+            var visibleRepoIds = repos.Where(r => scope.CanViewRepository(r, user)).Select(r => r.Id).ToHashSet();
             var repoMap = repos.ToDictionary(r => r.Id);
             var teamMap = (await store.ListTeamsAsync(ct)).ToDictionary(t => t.Id, t => t.Name);
             var ticketsByFinding = (await store.ListLinkedTicketsAsync(ct: ct))
@@ -35,7 +36,7 @@ public static class FindingsAndReportsEndpoints
                 .GroupBy(t => t.FindingId!.Value)
                 .ToDictionary(g => g.Key, g => (IReadOnlyList<LinkedTicketRecord>)g.ToList());
 
-            var findings = InventoryEndpoints.FilterFindingsForUser(await store.ListFindingsAsync(ct), visibleRepoIds, user);
+            var findings = (await store.ListFindingsAsync(ct)).Where(f => visibleRepoIds.Contains(f.RepositoryId)).ToList();
             var now = DateTimeOffset.UtcNow;
 
             var filtered = findings.Where(f =>
@@ -68,12 +69,14 @@ public static class FindingsAndReportsEndpoints
         });
 
         // Finding Detail
-        api.MapGet("/findings/{id:guid}", async (Guid id, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapGet("/findings/{id:guid}", async (Guid id, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var finding = await store.GetFindingByIdAsync(id, ct);
             if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
-            if (!CanViewFinding(finding, user)) return ApiResults.Error(403, "Forbidden.");
+            var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
+            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var repos = (await store.ListRepositoriesAsync(ct)).ToDictionary(r => r.Id);
             var teams = (await store.ListTeamsAsync(ct)).ToDictionary(t => t.Id, t => t.Name);
@@ -89,11 +92,14 @@ public static class FindingsAndReportsEndpoints
         });
 
         // Update Finding Triage / Status / Risk Acceptance
-        api.MapPatch("/findings/{id:guid}", async (Guid id, UpdateFindingTriageRequest req, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapPatch("/findings/{id:guid}", async (Guid id, UpdateFindingTriageRequest req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var finding = await store.GetFindingByIdAsync(id, ct);
             if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
+            var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
+            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var (ok, errorResult) = AuthorizeFindingMutation(user, finding, req);
             if (!ok) return errorResult!;
@@ -117,6 +123,10 @@ public static class FindingsAndReportsEndpoints
                 riskExpires = req.RiskExpiresAt;
             }
 
+            var resolvedAt = nextStatus is FindingStatuses.Mitigated or FindingStatuses.Resolved
+                ? (finding.ResolvedAt ?? DateTimeOffset.UtcNow)
+                : (FindingStatuses.IsClosed(nextStatus) ? finding.ResolvedAt : null);
+
             var updated = finding with
             {
                 Status = nextStatus,
@@ -126,6 +136,7 @@ public static class FindingsAndReportsEndpoints
                 RiskAcceptanceReason = riskReason,
                 RiskApprovedBy = riskApprovedBy,
                 RiskExpiresAt = riskExpires,
+                ResolvedAt = resolvedAt,
                 UpdatedAt = DateTimeOffset.UtcNow
             };
 
@@ -154,10 +165,15 @@ public static class FindingsAndReportsEndpoints
                 var (ok, _) = AuthorizeFindingMutation(user, finding, triageReq);
                 if (!ok) return ApiResults.Error(403, $"Not authorized to update finding {fid}.");
 
+                var resolvedAt = req.Status is FindingStatuses.Mitigated or FindingStatuses.Resolved
+                    ? (finding.ResolvedAt ?? DateTimeOffset.UtcNow)
+                    : (FindingStatuses.IsClosed(req.Status) ? finding.ResolvedAt : null);
+
                 await store.UpdateFindingAsync(finding with
                 {
                     Status = req.Status,
                     AssignedTeamId = req.AssignedTeamId ?? finding.AssignedTeamId,
+                    ResolvedAt = resolvedAt,
                     UpdatedAt = DateTimeOffset.UtcNow
                 }, ct);
                 if (!string.IsNullOrWhiteSpace(req.Note))
@@ -189,11 +205,14 @@ public static class FindingsAndReportsEndpoints
         // Assigned SBOM Reports (Team Workflow)
         // =====================================================================
 
-        api.MapGet("/reports", async (Guid? teamId, string? status, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapGet("/reports", async (Guid? teamId, string? status, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var allReports = await store.ListReportsAsync(ct);
-            var repos = (await store.ListRepositoriesAsync(ct)).ToDictionary(r => r.Id);
+            var allRepos = await store.ListRepositoriesAsync(ct);
+            var visibleRepoIds = allRepos.Where(r => scope.CanViewRepository(r, user)).Select(r => r.Id).ToHashSet();
+            var repos = allRepos.ToDictionary(r => r.Id);
             var teams = (await store.ListTeamsAsync(ct)).ToDictionary(t => t.Id, t => t.Name);
             var allFindings = (await store.ListFindingsAsync(ct)).ToDictionary(f => f.Id);
             var ticketsByReport = (await store.ListLinkedTicketsAsync(ct: ct))
@@ -202,7 +221,7 @@ public static class FindingsAndReportsEndpoints
                 .ToDictionary(g => g.Key, g => (IReadOnlyList<LinkedTicketRecord>)g.ToList());
 
             var visible = allReports.Where(r =>
-                user.CanViewTeam(r.AssignedTeamId) &&
+                visibleRepoIds.Contains(r.RepositoryId) &&
                 (!teamId.HasValue || r.AssignedTeamId == teamId.Value) &&
                 (string.IsNullOrWhiteSpace(status) || r.Status.Equals(status, StringComparison.OrdinalIgnoreCase))).ToList();
 
@@ -217,12 +236,14 @@ public static class FindingsAndReportsEndpoints
             return Results.Ok(result);
         });
 
-        api.MapGet("/reports/{id:guid}", async (Guid id, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapGet("/reports/{id:guid}", async (Guid id, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var report = await store.GetReportByIdAsync(id, ct);
             if (report is null) return Results.NotFound(new ApiErrorResponse("Report not found."));
-            if (!user.CanViewTeam(report.AssignedTeamId)) return ApiResults.Error(403, "Forbidden.");
+            var repo = await store.GetRepositoryByIdAsync(report.RepositoryId, ct);
+            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var repos = (await store.ListRepositoriesAsync(ct)).ToDictionary(r => r.Id);
             var teams = (await store.ListTeamsAsync(ct)).ToDictionary(t => t.Id, t => t.Name);
@@ -248,6 +269,7 @@ public static class FindingsAndReportsEndpoints
             ISbomStore store,
             TicketingService ticketing,
             INotificationDispatcher notifications,
+            EmailEscalationService emailEscalation,
             CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
@@ -316,6 +338,15 @@ public static class FindingsAndReportsEndpoints
                 hasKev ? SeverityLevels.Critical : highestSev,
                 ct: ct);
 
+            // Also send ACS themed assignment email if ACS is configured
+            try
+            {
+                await emailEscalation.SendNudgeAsync(new SendEmailNudgeRequest(
+                    TeamId: team.Id, ReportId: report.Id, FindingId: null,
+                    TemplateSlug: "report-assigned", OverrideRecipients: null, CustomNote: req.Notes), user.Email, ct);
+            }
+            catch { }
+
             return Results.Created($"/api/reports/{report.Id}", new OperationStatusResponse("Created", "SBOM report assigned.", report.Id));
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
 
@@ -362,16 +393,17 @@ public static class FindingsAndReportsEndpoints
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead, AppRoles.TeamMember);
 
         // Export Assigned Report (CycloneDX JSON, SPDX JSON, CSV, Printable HTML/PDF)
-        api.MapGet("/reports/{id:guid}/export", async (Guid id, string? format, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapGet("/reports/{id:guid}/export", async (Guid id, string? format, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             var report = await store.GetReportByIdAsync(id, ct);
             if (report is null) return Results.NotFound(new ApiErrorResponse("Report not found."));
-            if (!user.CanViewTeam(report.AssignedTeamId)) return ApiResults.Error(403, "Forbidden.");
+            var repo = await store.GetRepositoryByIdAsync(report.RepositoryId, ct);
+            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var snap = await store.GetSnapshotByIdAsync(report.SnapshotId, ct);
-            var repo = await store.GetRepositoryByIdAsync(report.RepositoryId, ct);
-            if (snap is null || repo is null) return Results.NotFound(new ApiErrorResponse("Report snapshot not found."));
+            if (snap is null) return Results.NotFound(new ApiErrorResponse("Report snapshot not found."));
 
             var fmt = (format ?? "html").ToLowerInvariant();
             var safeName = $"report-{repo.Name}-{report.Id.ToString()[..8]}";
@@ -432,6 +464,17 @@ public static class FindingsAndReportsEndpoints
             }
 
             return Results.BadRequest(new ApiErrorResponse("Provide either findingId or reportId."));
+        }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead);
+
+        // Manual ACS Email Escalation / Nudge ("Annoy Team / Owner")
+        api.MapPost("/emails/nudge", async (SendEmailNudgeRequest req, HttpContext ctx, EmailEscalationService escalation, CancellationToken ct) =>
+        {
+            var user = ctx.GetCurrentUser()!;
+            if (!user.HasGlobalVisibility && req.TeamId.HasValue && !user.CanManageTeam(req.TeamId.Value))
+                return ApiResults.Error(403, "Forbidden.");
+
+            var log = await escalation.SendNudgeAsync(req, user.Email, ct);
+            return Results.Ok(log);
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead);
 
         // Inbound Two-Way Sync Webhooks (verified by connector webhook secret)

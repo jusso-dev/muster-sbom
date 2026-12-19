@@ -1,0 +1,13 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "dotnet-isolated",
+    "MUSTER_SCAN_CRON": "0 0 * * * *",
+    "MUSTER_NAG_CRON": "0 0 */6 * * *",
+    "MUSTER_WEEKLY_CRON": "0 0 8 * * 1",
+    "ConnectionStrings__Postgres": "Host=localhost;Port=5432;Database=muster;Username=muster;Password=change-me",
+    "SBOM_MASTER_KEY": "<32-byte-base64-key>",
+    "App__PublicBaseUrl": "https://muster.example.com"
+  }
+}

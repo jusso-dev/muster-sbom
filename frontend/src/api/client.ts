@@ -1,16 +1,21 @@
 import type {
+  AcsEmailSettings,
   AuditLog,
   AuthConfig,
   AutoTicketRule,
   AzureDevOpsOrg,
   CurrentUser,
   DashboardSummary,
+  EmailDispatchLog,
+  EmailTemplate,
   FindingComment,
   FindingDetail,
   FindingListItem,
   GroupRoleMapping,
   LinkedTicket,
   NotificationChannel,
+  ProjectAccessGrant,
+  ProjectSummary,
   RepositoryDetail,
   RepositoryListItem,
   SamlSettings,
@@ -180,7 +185,44 @@ export const api = {
   listUsers: () => request<UserRecord[]>('/api/users'),
   createTeam: (payload: Partial<TeamRecord> & { name: string }) =>
     request<TeamRecord>('/api/admin/teams', { method: 'POST', body: JSON.stringify(payload) }),
+  updateTeam: (id: string, payload: Partial<TeamRecord> & { name: string }) =>
+    request<TeamRecord>('/api/admin/teams/' + id, { method: 'PUT', body: JSON.stringify(payload) }),
   deleteTeam: (id: string) => request('/api/admin/teams/' + id, { method: 'DELETE' }),
+
+  // Project Access Control
+  listAdminProjects: () => request<ProjectSummary[]>('/api/admin/projects'),
+  createProjectGrant: (payload: {
+    orgId: string;
+    projectName: string;
+    principalType: string;
+    principalId: string;
+    principalDisplayName: string;
+    accessLevel: string;
+  }) => request<ProjectAccessGrant>('/api/admin/project-grants', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteProjectGrant: (id: string) => request('/api/admin/project-grants/' + id, { method: 'DELETE' }),
+
+  // ACS Email, Custom Themed Templates & Nudging
+  getAcsEmailSettings: () => request<AcsEmailSettings>('/api/admin/acs-email'),
+  saveAcsEmailSettings: (payload: Record<string, unknown>) =>
+    request<AcsEmailSettings>('/api/admin/acs-email', { method: 'PUT', body: JSON.stringify(payload) }),
+  listEmailTemplates: () => request<EmailTemplate[]>('/api/admin/email-templates'),
+  saveEmailTemplate: (payload: Record<string, unknown>) =>
+    request<EmailTemplate>('/api/admin/email-templates', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteEmailTemplate: (id: string) => request('/api/admin/email-templates/' + id, { method: 'DELETE' }),
+  previewEmailTemplate: (payload: Record<string, unknown>) =>
+    request<{ renderedSubject: string; renderedHtml: string }>('/api/admin/email-templates/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listEmailLogs: () => request<EmailDispatchLog[]>('/api/admin/email-logs'),
+  sendEmailNudge: (payload: {
+    teamId?: string;
+    reportId?: string;
+    findingId?: string;
+    templateSlug?: string;
+    overrideRecipients?: string;
+    customNote?: string;
+  }) => request<EmailDispatchLog>('/api/emails/nudge', { method: 'POST', body: JSON.stringify(payload) }),
 
   getSamlSettings: () => request<SamlSettings>('/api/admin/saml'),
   saveSamlSettings: (payload: Record<string, unknown>) =>

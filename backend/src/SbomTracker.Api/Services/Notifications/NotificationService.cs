@@ -100,7 +100,9 @@ public sealed class NotificationDispatcher(
 
     private async Task SendSlackAsync(NotificationChannelRecord ch, string title, string msg, string? url, CancellationToken ct)
     {
-        var text = string.IsNullOrWhiteSpace(url) ? $"*{title}*\n{msg}" : $"*{title}*\n{msg}\n<{url}|View in SBOM Tracker>";
+        // Slack mrkdwn control characters from repo/team names are escaped so they can't form links.
+        static string Esc(string v) => v.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+        var text = string.IsNullOrWhiteSpace(url) ? $"*{Esc(title)}*\n{Esc(msg)}" : $"*{Esc(title)}*\n{Esc(msg)}\n<{url}|View in Muster>";
         var json = JsonSerializer.Serialize(new SlackWebhookPayload { Text = text }, AppJsonSerializerContext.Default.SlackWebhookPayload);
         var client = httpClientFactory.CreateClient("notifications");
         using var resp = await client.PostAsync(ch.EndpointOrHost, new StringContent(json, Encoding.UTF8, "application/json"), ct);

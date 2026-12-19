@@ -67,39 +67,62 @@ public sealed class AuthSessionService(
         IReadOnlyList<string> entraGroupIds,
         CancellationToken ct = default)
     {
+        var (roles, teamIds, _) = await ResolveAccessAsync(entraGroupIds, ct);
+        return (roles, teamIds);
+    }
+
+    private static int RoleRank(string role) => role switch
+    {
+        AppRoles.TeamLead => 3,
+        AppRoles.TeamMember => 2,
+        AppRoles.ReadOnly => 1,
+        _ => 0
+    };
+
+    /// <summary>
+    /// Resolves global roles, team membership, and the role held IN EACH TEAM from the user's Entra groups
+    /// against the CURRENT group mappings. Called at login and on every request, so removing a mapping or
+    /// a team takes effect immediately instead of when the session expires.
+    /// </summary>
+    public async Task<(IReadOnlyList<string> Roles, IReadOnlyList<Guid> TeamIds, IReadOnlyDictionary<Guid, string> TeamRoles)> ResolveAccessAsync(
+        IReadOnlyList<string> entraGroupIds,
+        CancellationToken ct = default)
+    {
         var mappings = await store.ListGroupMappingsAsync(ct);
         var teams = await store.ListTeamsAsync(ct);
+        var existingTeams = teams.Select(t => t.Id).ToHashSet();
 
         var groupSet = new HashSet<string>(entraGroupIds, StringComparer.OrdinalIgnoreCase);
         var roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var teamIds = new HashSet<Guid>();
+        var teamRoles = new Dictionary<Guid, string>();
+
+        void Grant(Guid teamId, string role)
+        {
+            if (!existingTeams.Contains(teamId)) return;
+            if (!teamRoles.TryGetValue(teamId, out var current) || RoleRank(role) > RoleRank(current))
+                teamRoles[teamId] = role;
+        }
 
         foreach (var mapping in mappings)
         {
-            if (groupSet.Contains(mapping.EntraGroupId))
-            {
-                roles.Add(mapping.Role);
-                if (mapping.TeamId.HasValue)
-                    teamIds.Add(mapping.TeamId.Value);
-            }
+            if (!groupSet.Contains(mapping.EntraGroupId)) continue;
+            roles.Add(mapping.Role);
+            if (mapping.TeamId.HasValue)
+                Grant(mapping.TeamId.Value, RoleRank(mapping.Role) > 0 ? mapping.Role : AppRoles.ReadOnly);
         }
 
-        // Also match teams whose direct EntraGroupId is in the user's groups
+        // A team's own EntraGroupId gives membership (view) only, never the user's highest role.
         foreach (var team in teams)
         {
             if (!string.IsNullOrWhiteSpace(team.EntraGroupId) && groupSet.Contains(team.EntraGroupId))
-            {
-                teamIds.Add(team.Id);
-            }
+                Grant(team.Id, AppRoles.ReadOnly);
         }
 
         // Default to ReadOnly if authenticated via SAML with no explicit mapping
         if (roles.Count == 0 && entraGroupIds.Count > 0)
-        {
             roles.Add(AppRoles.ReadOnly);
-        }
 
-        return (roles.ToList(), teamIds.ToList());
+        return (roles.ToList(), teamRoles.Keys.ToList(), teamRoles);
     }
 
     public async Task<(string RawToken, AuthenticatedUser User)> CreateUserSessionAsync(
@@ -113,7 +136,7 @@ public sealed class AuthSessionService(
         CancellationToken ct = default)
     {
         var user = await store.UpsertUserAsync(entraOid, email, displayName, ct);
-        var (mappedRoles, teamIds) = await ResolveRolesAndTeamsAsync(entraGroups, ct);
+        var (mappedRoles, teamIds, teamRoles) = await ResolveAccessAsync(entraGroups, ct);
         var roles = explicitRolesOverride is { Count: > 0 } && mappedRoles.Count == 0
             ? explicitRolesOverride
             : mappedRoles.Count > 0 ? mappedRoles : [AppRoles.ReadOnly];
@@ -130,7 +153,7 @@ public sealed class AuthSessionService(
 
         var authUser = new AuthenticatedUser(
             user.Id, user.EntraOid, user.Email, user.DisplayName,
-            roles, teamIds, entraGroups, samlNameId, samlSessionIndex);
+            roles, teamIds, entraGroups, samlNameId, samlSessionIndex, teamRoles);
         return (rawToken, authUser);
     }
 
@@ -142,10 +165,34 @@ public sealed class AuthSessionService(
         if (result is null) return null;
 
         var (session, user) = result.Value;
+
+        // Dev-persona sessions die the moment dev mode is off (e.g. the same database moved to Production),
+        // instead of living out their lifetime with credential-free admin rights (audit X-1416934743).
+        if (user.EntraOid.StartsWith("dev-oid-", StringComparison.Ordinal) && !IsDevModeActive)
+        {
+            await store.DeleteSessionByTokenHashAsync(hash, ct);
+            return null;
+        }
+
+        // Re-resolve against the current mappings on every request: a deleted group mapping, a removed
+        // team, or a demotion applies immediately rather than after SessionLifetimeHours.
+        var (roles, teamIds, teamRoles) = await ResolveAccessAsync(session.EntraGroups, ct);
+        var mappedAny = roles.Any(r => !r.Equals(AppRoles.ReadOnly, StringComparison.OrdinalIgnoreCase)) || teamIds.Count > 0;
+        if (!mappedAny && IsDevModeActive && session.Roles.Count > 0 &&
+            user.EntraOid.StartsWith("dev-oid-", StringComparison.Ordinal))
+        {
+            // Dev persona sessions created with an explicit role override (no matching mapping).
+            roles = session.Roles;
+        }
+        else if (roles.Count == 0)
+        {
+            roles = [AppRoles.ReadOnly];
+        }
+
         return new AuthenticatedUser(
             user.Id, user.EntraOid, user.Email, user.DisplayName,
-            session.Roles, session.TeamIds, session.EntraGroups,
-            session.SamlNameId, session.SamlSessionIndex);
+            roles, teamIds, session.EntraGroups,
+            session.SamlNameId, session.SamlSessionIndex, teamRoles);
     }
 
     public async Task InvalidateSessionAsync(string? rawToken, CancellationToken ct = default)

@@ -44,10 +44,29 @@ public sealed class MasterKeyKekProvider : IKekProvider
                 throw new InvalidOperationException("Crypto:MasterKeyBase64 / SBOM_MASTER_KEY must decode to exactly 32 bytes (AES-256).");
             _kek = raw;
         }
-        else if (env.IsDevelopment() || env.IsEnvironment("Testing"))
+        else if (env.IsEnvironment("Testing"))
         {
-            logger.LogWarning("No SBOM_MASTER_KEY configured in {Env}; using deterministic dev-only KEK. Set SBOM_MASTER_KEY in production!", env.EnvironmentName);
-            _kek = SHA256.HashData(Encoding.UTF8.GetBytes("sbom-tracker-dev-only-master-key-do-not-use-in-prod"));
+            _kek = SHA256.HashData(Encoding.UTF8.GetBytes("sbom-tracker-test-only-key"));
+        }
+        else if (env.IsDevelopment())
+        {
+            // Audit X-36c387f96a: never derive the KEK from a constant in the source. Generate a random key once
+            // and keep it in a file next to the app data, so dev secrets survive restarts but aren't public.
+            var keyPath = Environment.GetEnvironmentVariable("SBOM_DEV_KEK_FILE")
+                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "muster", "dev-kek.bin");
+            if (File.Exists(keyPath) && new FileInfo(keyPath).Length == 32)
+            {
+                _kek = File.ReadAllBytes(keyPath);
+            }
+            else
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(keyPath)!);
+                _kek = RandomNumberGenerator.GetBytes(32);
+                File.WriteAllBytes(keyPath, _kek);
+                if (!OperatingSystem.IsWindows())
+                    File.SetUnixFileMode(keyPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            logger.LogWarning("No SBOM_MASTER_KEY configured in Development; using a random per-machine dev KEK at {Path}. Set SBOM_MASTER_KEY in production.", keyPath);
         }
         else
         {

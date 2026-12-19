@@ -9,8 +9,8 @@ RUN dotnet publish src/SbomTracker.Functions/SbomTracker.Functions.csproj -c Rel
 
 FROM mcr.microsoft.com/azure-functions/dotnet-isolated:4-dotnet-isolated10.0 AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git && rm -rf /var/lib/apt/lists/*
-RUN curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin || true
-RUN curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin || true
+COPY scripts/install-scanners.sh /tmp/install-scanners.sh
+RUN sh /tmp/install-scanners.sh && rm /tmp/install-scanners.sh
 ENV AzureWebJobsScriptRoot=/home/site/wwwroot \
     AzureFunctionsJobHost__Logging__Console__IsEnabled=true
 COPY --from=build /home/site/wwwroot /home/site/wwwroot

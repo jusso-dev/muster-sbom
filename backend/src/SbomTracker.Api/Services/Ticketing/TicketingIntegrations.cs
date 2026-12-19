@@ -1,3 +1,4 @@
+using SbomTracker.Api.Services.Metrics;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -139,7 +140,9 @@ public sealed class JiraTicketingIntegration(IHttpClientFactory httpClientFactor
     {
         "done" or "closed" or "resolved" => FindingStatuses.Resolved,
         "in progress" or "in review" => FindingStatuses.InProgress,
-        "won't fix" or "declined" => FindingStatuses.AcceptedRisk,
+        // Risk acceptance needs an analyst, a justification and an expiry, so an external
+        // "won't fix" never becomes AcceptedRisk; it leaves the finding open for triage.
+        "won't fix" or "declined" => FindingStatuses.Assigned,
         _ => FindingStatuses.Assigned
     };
 
@@ -234,6 +237,8 @@ public sealed class TicketingService(
     {
         var connector = await store.GetTicketingConnectorAsync(connectorId, ct)
             ?? throw new KeyNotFoundException("Ticketing connector not found.");
+        if (!connector.IsEnabled)
+            throw new InvalidOperationException("Ticketing connector is disabled.");
         var impl = integrations.FirstOrDefault(i => i.Provider.Equals(connector.Provider, StringComparison.OrdinalIgnoreCase))
             ?? throw new NotSupportedException($"Unsupported ticketing provider: {connector.Provider}");
 
@@ -260,7 +265,7 @@ public sealed class TicketingService(
             ext.ExternalStatus, finding.Id, null, createdBy, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow), ct);
 
         await store.AddAuditLogAsync(null, createdBy, "TicketCreated", "Finding", finding.Id.ToString(),
-            $"{{\"provider\":\"{connector.Provider}\",\"key\":\"{ext.ExternalKey}\"}}", ct);
+            $"{{\"provider\":\"{AuditJson.S(connector.Provider)}\",\"key\":\"{AuditJson.S(ext.ExternalKey)}\"}}", ct);
         return ticket;
     }
 
@@ -276,6 +281,8 @@ public sealed class TicketingService(
     {
         var connector = await store.GetTicketingConnectorAsync(connectorId, ct)
             ?? throw new KeyNotFoundException("Ticketing connector not found.");
+        if (!connector.IsEnabled)
+            throw new InvalidOperationException("Ticketing connector is disabled.");
         var impl = integrations.FirstOrDefault(i => i.Provider.Equals(connector.Provider, StringComparison.OrdinalIgnoreCase))
             ?? throw new NotSupportedException($"Unsupported ticketing provider: {connector.Provider}");
 
@@ -301,7 +308,7 @@ public sealed class TicketingService(
             ext.ExternalStatus, null, report.Id, createdBy, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow), ct);
 
         await store.AddAuditLogAsync(null, createdBy, "TicketCreated", "Report", report.Id.ToString(),
-            $"{{\"provider\":\"{connector.Provider}\",\"key\":\"{ext.ExternalKey}\"}}", ct);
+            $"{{\"provider\":\"{AuditJson.S(connector.Provider)}\",\"key\":\"{AuditJson.S(ext.ExternalKey)}\"}}", ct);
         return ticket;
     }
 
@@ -362,6 +369,11 @@ public sealed class TicketingService(
 
     public async Task ApplyInboundTicketStatusAsync(LinkedTicketRecord ticket, string provider, string externalStatus, CancellationToken ct = default)
     {
+        // Only a CHANGE of external status moves the finding: a replayed or duplicate delivery of the same status
+        // must not undo triage done in Muster since (audit X-94d1f1ec70). Polling already behaves this way.
+        if (string.Equals(ticket.ExternalStatus?.Trim(), externalStatus?.Trim(), StringComparison.OrdinalIgnoreCase))
+            return;
+        externalStatus ??= "";
         await store.UpdateLinkedTicketStatusAsync(ticket.Id, externalStatus, DateTimeOffset.UtcNow, ct);
         var mappedStatus = provider.Equals("ServiceNow", StringComparison.OrdinalIgnoreCase)
             ? ServiceNowTicketingIntegration.MapStateToFindingStatus(externalStatus)
@@ -370,11 +382,25 @@ public sealed class TicketingService(
         if (ticket.FindingId.HasValue)
         {
             var finding = await store.GetFindingByIdAsync(ticket.FindingId.Value, ct);
-            if (finding is not null && !finding.Status.Equals(mappedStatus, StringComparison.OrdinalIgnoreCase))
+            var analystDecision = finding is not null &&
+                (finding.Status.Equals(FindingStatuses.AcceptedRisk, StringComparison.OrdinalIgnoreCase) ||
+                 finding.Status.Equals(FindingStatuses.FalsePositive, StringComparison.OrdinalIgnoreCase));
+            if (finding is not null && !analystDecision && !finding.Status.Equals(mappedStatus, StringComparison.OrdinalIgnoreCase))
             {
-                await store.UpdateFindingAsync(finding with { Status = mappedStatus, UpdatedAt = DateTimeOffset.UtcNow }, ct);
+                var synced = finding with { Status = mappedStatus, UpdatedAt = DateTimeOffset.UtcNow };
+                // A ticket closed in Jira/ServiceNow is a CLAIM of a fix; it still needs proof before it counts for MTTR.
+                if (mappedStatus is FindingStatuses.Resolved or FindingStatuses.Mitigated)
+                {
+                    var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
+                    synced = ResolutionVerification.Claim(synced, mappedStatus, $"sync:{provider}", DateTimeOffset.UtcNow, repo?.LastScannedCommitSha);
+                }
+                else if (finding.Status is FindingStatuses.Resolved or FindingStatuses.Mitigated)
+                {
+                    synced = ResolutionVerification.Withdraw(synced);
+                }
+                await store.UpdateFindingAsync(synced, ct);
                 await store.AddAuditLogAsync(null, $"sync:{provider}", "TicketStatusSynced", "Finding", finding.Id.ToString(),
-                    $"{{\"externalKey\":\"{ticket.ExternalKey}\",\"externalStatus\":\"{externalStatus}\",\"mappedStatus\":\"{mappedStatus}\"}}", ct);
+                    $"{{\"externalKey\":\"{AuditJson.S(ticket.ExternalKey)}\",\"externalStatus\":\"{AuditJson.S(externalStatus)}\",\"mappedStatus\":\"{AuditJson.S(mappedStatus)}\"}}", ct);
             }
         }
     }

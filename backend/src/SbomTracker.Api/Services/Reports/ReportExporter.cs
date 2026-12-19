@@ -163,10 +163,13 @@ public static class ReportExporter
         return sb.ToString();
     }
 
-    private static string Csv(string? value)
+    public static string Csv(string? value)
     {
         var v = value ?? "";
-        return v.Contains(',') || v.Contains('"') || v.Contains('\n')
+        // Neutralise spreadsheet formula injection from repository-controlled fields (CWE-1236).
+        if (v.Length > 0 && v[0] is '=' or '+' or '-' or '@' or '\t' or '\r')
+            v = "'" + v;
+        return v.Contains(',') || v.Contains('"') || v.Contains('\n') || v.Contains('\r')
             ? $"\"{v.Replace("\"", "\"\"")}\""
             : v;
     }

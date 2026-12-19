@@ -18,12 +18,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Syft, Trivy, and OSV-Scanner CLIs (best-effort multi-arch)
-ARG TARGETARCH=amd64
-RUN curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin || true
-RUN curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin || true
-RUN curl -sSfL "https://github.com/google/osv-scanner/releases/latest/download/osv-scanner_linux_${TARGETARCH}" -o /usr/local/bin/osv-scanner \
-    && chmod +x /usr/local/bin/osv-scanner || true
+# Install pinned Syft, Trivy and OSV-Scanner releases, verified against their published checksums
+COPY scripts/install-scanners.sh /tmp/install-scanners.sh
+RUN sh /tmp/install-scanners.sh && rm /tmp/install-scanners.sh
 
 RUN useradd --create-home --uid 10001 sbomapp
 WORKDIR /app

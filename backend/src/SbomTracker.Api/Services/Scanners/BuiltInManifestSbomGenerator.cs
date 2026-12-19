@@ -13,6 +13,14 @@ namespace SbomTracker.Api.Services.Scanners;
 /// </summary>
 public sealed class BuiltInManifestSbomGenerator(IOptions<ScannerOptions> options) : ISbomGenerator
 {
+    static BuiltInManifestSbomGenerator()
+    {
+        // Repository files are untrusted: bound every Regex in this process unless the host already set one.
+        // A per-file RegexMatchTimeoutException is caught by the per-file handler below and skips that file.
+        if (AppContext.GetData("REGEX_DEFAULT_MATCH_TIMEOUT") is null)
+            AppDomain.CurrentDomain.SetData("REGEX_DEFAULT_MATCH_TIMEOUT", TimeSpan.FromSeconds(2));
+    }
+
     public string Name => "builtin-manifest-sbom";
 
     public Task<bool> IsAvailableAsync(CancellationToken ct = default) => Task.FromResult(true);
@@ -353,7 +361,7 @@ public sealed class BuiltInManifestSbomGenerator(IOptions<ScannerOptions> option
         {
             var line = raw.Split('#')[0].Trim();
             if (string.IsNullOrWhiteSpace(line) || line.StartsWith('-')) continue;
-            var m = Regex.Match(line, @"^([A-Za-z0-9._-]+)(?:\[[^\]]+\])?\s*(?:==|>=|~=)\s*([A-Za-z0-9._-]+)");
+            var m = Regex.Match(line, @"^([A-Za-z0-9._-]+)(?:\[[^\]\n]{1,200}\])?[ \t]*(?:==|>=|~=)[ \t]*([A-Za-z0-9._-]+)");
             if (m.Success)
                 add(MakePurl("pypi", m.Groups[1].Value.ToLowerInvariant(), m.Groups[2].Value), m.Groups[1].Value, m.Groups[2].Value, "pypi", true, "", relPath);
         }
@@ -362,7 +370,7 @@ public sealed class BuiltInManifestSbomGenerator(IOptions<ScannerOptions> option
     private static async Task ParsePyProjectTomlAsync(string file, string relPath, AddComponent add, CancellationToken ct)
     {
         var text = await File.ReadAllTextAsync(file, ct);
-        foreach (Match m in Regex.Matches(text, @"""([A-Za-z0-9._-]+)(?:\[[^\]]+\])?\s*(?:==|>=|~=)\s*([0-9][A-Za-z0-9._-]*)"""))
+        foreach (Match m in Regex.Matches(text, @"""([A-Za-z0-9._-]+)(?:\[[^\]\n""]{1,200}\])?[ \t]*(?:==|>=|~=)[ \t]*([0-9][A-Za-z0-9._-]*)"""))
         {
             add(MakePurl("pypi", m.Groups[1].Value.ToLowerInvariant(), m.Groups[2].Value), m.Groups[1].Value, m.Groups[2].Value, "pypi", true, "", relPath);
         }
@@ -496,7 +504,7 @@ public sealed class BuiltInManifestSbomGenerator(IOptions<ScannerOptions> option
     private static async Task ParseGemfileLockAsync(string file, string relPath, AddComponent add, CancellationToken ct)
     {
         var text = await File.ReadAllTextAsync(file, ct);
-        foreach (Match m in Regex.Matches(text, @"^\s{4}([A-Za-z0-9._-]+)\s+\(([0-9][^)]+)\)", RegexOptions.Multiline))
+        foreach (Match m in Regex.Matches(text, @"^ {4}([A-Za-z0-9._-]+)[ \t]+\(([0-9][^)\n]{0,200})\)", RegexOptions.Multiline))
         {
             add(MakePurl("gem", m.Groups[1].Value, m.Groups[2].Value), m.Groups[1].Value, m.Groups[2].Value, "rubygems", false, "", relPath);
         }
@@ -519,7 +527,7 @@ public sealed class BuiltInManifestSbomGenerator(IOptions<ScannerOptions> option
     private static async Task ParseGradleAsync(string file, string relPath, AddComponent add, CancellationToken ct)
     {
         var text = await File.ReadAllTextAsync(file, ct);
-        foreach (Match m in Regex.Matches(text, @"([a-zA-Z0-9._-]+):([a-zA-Z0-9._-]+):([0-9][a-zA-Z0-9._-]+)"))
+        foreach (Match m in Regex.Matches(text, @"(?<![a-zA-Z0-9._-])([a-zA-Z0-9._-]{1,200}):([a-zA-Z0-9._-]{1,200}):([0-9][a-zA-Z0-9._-]{0,100})"))
         {
             add(MakePurl("maven", m.Groups[2].Value, m.Groups[3].Value, m.Groups[1].Value), $"{m.Groups[1].Value}:{m.Groups[2].Value}", m.Groups[3].Value, "maven", true, "", relPath);
         }
@@ -543,7 +551,7 @@ public sealed class BuiltInManifestSbomGenerator(IOptions<ScannerOptions> option
     private static async Task ParsePodfileLockAsync(string file, string relPath, AddComponent add, CancellationToken ct)
     {
         var text = await File.ReadAllTextAsync(file, ct);
-        foreach (Match m in Regex.Matches(text, @"^\s{2}-\s+([A-Za-z0-9._/-]+)\s+\(([0-9][^)]+)\)", RegexOptions.Multiline))
+        foreach (Match m in Regex.Matches(text, @"^ {2}-[ \t]+([A-Za-z0-9._/-]+)[ \t]+\(([0-9][^)\n]{0,200})\)", RegexOptions.Multiline))
         {
             add(MakePurl("cocoapods", m.Groups[1].Value, m.Groups[2].Value), m.Groups[1].Value, m.Groups[2].Value, "cocoapods", false, "", relPath);
         }

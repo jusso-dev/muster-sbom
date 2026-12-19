@@ -1,3 +1,5 @@
+using System.Text;
+using System.Security.Cryptography;
 using Microsoft.Extensions.Options;
 using SbomTracker.Api.Configuration;
 using SbomTracker.Api.Database.Repositories;
@@ -9,6 +11,8 @@ namespace SbomTracker.Api.Endpoints;
 
 public static class AuthEndpoints
 {
+    private const string SamlBindingCookie = "muster_saml_req";
+
     public static void MapAuthEndpoints(this WebApplication app)
     {
         app.MapGet("/api/health", () => Results.Ok(new OperationStatusResponse("Healthy", "Muster API is running.")));
@@ -75,7 +79,7 @@ public static class AuthEndpoints
                 ct: ct);
 
             sessionSvc.AppendSessionCookie(ctx.Response, rawToken);
-            await store.AddAuditLogAsync(user.UserId, user.Email, "DevModeLogin", "User", user.UserId.ToString(), $"{{\"persona\":\"{persona.Key}\"}}", ct);
+            await store.AddAuditLogAsync(user.UserId, user.Email, "DevModeLogin", "User", user.UserId.ToString(), $"{{\"persona\":\"{AuditJson.S(persona.Key)}\"}}", ct);
 
             return Results.Ok(new CurrentUserResponse(
                 user.UserId, user.Email, user.DisplayName, user.Roles, user.TeamIds, user.EntraGroups));
@@ -90,7 +94,7 @@ public static class AuthEndpoints
         });
 
         // SP-Initiated SAML 2.0 Login Redirect
-        auth.MapGet("/saml/login", async (string? returnUrl, ISbomStore store, Saml2Service samlSvc, CancellationToken ct) =>
+        auth.MapGet("/saml/login", async (string? returnUrl, HttpContext ctx, ISbomStore store, Saml2Service samlSvc, CancellationToken ct) =>
         {
             var settings = await store.GetSamlSettingsAsync(ct);
             if (string.IsNullOrWhiteSpace(settings.IdpSsoUrl))
@@ -99,6 +103,16 @@ public static class AuthEndpoints
             var relay = string.IsNullOrWhiteSpace(returnUrl) ? "/" : returnUrl;
             var (requestId, redirectUrl) = await samlSvc.BuildAuthnRequestRedirectAsync(settings, relay, ct);
             await store.StoreSamlAuthnRequestAsync(requestId, relay, DateTimeOffset.UtcNow.AddMinutes(10), ct);
+            // Bind the pending request to THIS browser (login-CSRF protection). SameSite=None so the
+            // cross-site form POST from the IdP to /saml/acs carries it; Secure is required for None.
+            ctx.Response.Cookies.Append(SamlBindingCookie, AuthSessionService.HashToken(requestId), new CookieOptions
+            {
+                HttpOnly = true,
+                Secure = true,
+                SameSite = SameSiteMode.None,
+                Path = "/api/auth/saml",
+                MaxAge = TimeSpan.FromMinutes(10)
+            });
             return Results.Redirect(redirectUrl);
         });
 
@@ -123,28 +137,46 @@ public static class AuthEndpoints
 
             var settings = await store.GetSamlSettingsAsync(ct);
 
-            // Pre-extract InResponseTo to consume stored AuthnRequest if SP-initiated
-            var inResponseToValid = false;
             string? storedRelay = null;
+            SamlAssertionResult assertion;
             try
             {
-                var rawXml = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(samlResponse));
-                var match = System.Text.RegularExpressions.Regex.Match(rawXml, @"InResponseTo=""([^""]+)""");
-                if (match.Success)
+                // Validate first; only the InResponseTo value covered by the signature is trusted.
+                assertion = samlSvc.ValidateSamlResponse(samlResponse, settings);
+
+                if (assertion.InResponseTo is not null)
                 {
-                    var consumed = await store.ConsumeSamlAuthnRequestAsync(match.Groups[1].Value, ct);
-                    inResponseToValid = consumed.Found;
+                    // SP-initiated: the request must have been started from this browser and is consumed once.
+                    var binding = ctx.Request.Cookies[SamlBindingCookie];
+                    if (string.IsNullOrEmpty(binding) ||
+                        !CryptographicOperations.FixedTimeEquals(
+                            Encoding.UTF8.GetBytes(binding),
+                            Encoding.UTF8.GetBytes(AuthSessionService.HashToken(assertion.InResponseTo))))
+                        throw new InvalidOperationException("SAML response was not started from this browser.");
+
+                    var consumed = await store.ConsumeSamlAuthnRequestAsync(assertion.InResponseTo, ct);
+                    if (!consumed.Found)
+                        throw new InvalidOperationException("SAML InResponseTo does not match a pending AuthnRequest or has expired.");
                     storedRelay = consumed.RelayState;
                 }
+
+                if (!await store.TryConsumeSamlAssertionIdAsync(assertion.AssertionId, assertion.AssertionExpiresAt, ct))
+                    throw new InvalidOperationException("SAML assertion has already been used.");
             }
-            catch
+            catch (Exception ex) when (ex is InvalidOperationException or FormatException or System.Xml.XmlException or CryptographicException)
             {
-                return Results.BadRequest(new ApiErrorResponse("Invalid base64 SAMLResponse."));
+                // Details go to the server log only; the client gets a generic message.
+                ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("SamlAcs")
+                    .LogWarning("SAML assertion rejected: {Reason}", ex.Message);
+                return ApiResults.Error(401, "SAML assertion validation failed.");
+            }
+            finally
+            {
+                ctx.Response.Cookies.Delete(SamlBindingCookie, new CookieOptions { Path = "/api/auth/saml", Secure = true, SameSite = SameSiteMode.None });
             }
 
             try
             {
-                var assertion = samlSvc.ValidateSamlResponse(samlResponse, settings, inResponseToValid);
                 var groups = assertion.GroupObjectIds.ToList();
                 if (assertion.HasGroupOverage)
                 {
@@ -175,7 +207,9 @@ public static class AuthEndpoints
             }
             catch (Exception ex)
             {
-                return ApiResults.Error(401, "SAML assertion validation failed.", ex.Message);
+                ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("SamlAcs")
+                    .LogError(ex, "SAML session creation failed");
+                return ApiResults.Error(401, "SAML assertion validation failed.");
             }
         });
 

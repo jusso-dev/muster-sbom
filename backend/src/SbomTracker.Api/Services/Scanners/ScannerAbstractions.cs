@@ -91,6 +91,36 @@ public sealed class IsolatedScanWorkspace : IDisposable
         return full;
     }
 
+    /// <summary>
+    /// Deletes every symbolic link (file or directory) under the workspace. Run after cloning untrusted
+    /// content and before any external scanner, so syft/trivy/osv-scanner can never follow a link to
+    /// host files or another job's workspace. Manifests and lockfiles never need links. Returns the count.
+    /// </summary>
+    public int RemoveAllSymlinks()
+    {
+        var removed = 0;
+        var pending = new Stack<string>();
+        pending.Push(RootPath);
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+            {
+                if (entry.LinkTarget is not null)
+                {
+                    // Delete the link itself, never its target (no recursion through it).
+                    if (entry is DirectoryInfo d) d.Delete(recursive: false); else entry.Delete();
+                    removed++;
+                }
+                else if (entry is DirectoryInfo sub)
+                {
+                    pending.Push(sub.FullName);
+                }
+            }
+        }
+        return removed;
+    }
+
     public bool IsSafeFile(string filePath, long maxFileBytes)
     {
         try

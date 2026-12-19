@@ -67,6 +67,26 @@ public sealed record ResolvedProjectAccess(
         return repo.DefaultTeamId.HasValue && user.CanContributeToTeam(repo.DefaultTeamId.Value);
     }
 
+    /// <summary>
+    /// A finding is visible when its repository is visible AND (it is unassigned, assigned to one of the
+    /// caller's teams, or the caller holds an explicit grant on the project). Every read AND write path
+    /// must use this so a finding reassigned to another team can't be changed blind.
+    /// </summary>
+    public bool CanViewFinding(VulnerabilityFindingRecord finding, RepositoryRecord repo, AuthenticatedUser user)
+    {
+        if (HasGlobalVisibility) return true;
+        if (!CanViewRepository(repo, user)) return false;
+        return !finding.AssignedTeamId.HasValue ||
+               user.CanViewTeam(finding.AssignedTeamId.Value) ||
+               HasExplicitGrantForRepository(repo);
+    }
+
+    public bool CanContributeToFinding(VulnerabilityFindingRecord finding, RepositoryRecord repo, AuthenticatedUser user) =>
+        CanViewFinding(finding, repo, user) && CanContributeToRepository(repo, user);
+
+    public bool CanManageFinding(VulnerabilityFindingRecord finding, RepositoryRecord repo, AuthenticatedUser user) =>
+        CanViewFinding(finding, repo, user) && CanManageRepository(repo, user);
+
     public bool CanViewReport(SbomReportRecord report, RepositoryRecord repo, AuthenticatedUser user)
     {
         if (HasGlobalVisibility) return true;
@@ -119,10 +139,11 @@ public sealed class ProjectAccessResolver(ISbomStore store)
             var key = ResolvedProjectAccess.ProjectKey(g.OrgId, g.ProjectName);
             isolatedKeys.Add(key);
 
+            // User grants bind to immutable identifiers only (user id / Entra object id), never the mutable
+            // email claim, which the directory can change or reassign (audit X-1b2a5802a3).
             var matched = g.PrincipalType switch
             {
                 "User" => g.PrincipalId.Equals(userIdStr, StringComparison.OrdinalIgnoreCase) ||
-                          g.PrincipalId.Equals(user.Email, StringComparison.OrdinalIgnoreCase) ||
                           g.PrincipalId.Equals(user.EntraOid, StringComparison.OrdinalIgnoreCase),
                 "EntraGroup" => userGroups.Contains(g.PrincipalId),
                 "Team" => userTeams.Contains(g.PrincipalId),
@@ -131,12 +152,27 @@ public sealed class ProjectAccessResolver(ISbomStore store)
 
             if (!matched) continue;
 
-            if (!userAccess.TryGetValue(key, out var existing) || LevelRank(g.AccessLevel) > LevelRank(existing))
-                userAccess[key] = g.AccessLevel;
+            // A Team grant can never give more than the role the user holds IN that team: a ReadOnly member of
+            // team B must not become Lead on B's project because they lead team A.
+            var level = g.AccessLevel;
+            if (g.PrincipalType == "Team" && Guid.TryParse(g.PrincipalId, out var grantTeam))
+                level = MinLevel(level, RoleToLevel(user.RoleInTeam(grantTeam)));
+
+            if (!userAccess.TryGetValue(key, out var existing) || LevelRank(level) > LevelRank(existing))
+                userAccess[key] = level;
         }
 
         return new ResolvedProjectAccess(false, userAccess.Count > 0, isolatedKeys, userAccess);
     }
+
+    private static string RoleToLevel(string? teamRole) => teamRole switch
+    {
+        AppRoles.TeamLead => "Lead",
+        AppRoles.TeamMember => "Contributor",
+        _ => "ReadOnly"
+    };
+
+    private static string MinLevel(string a, string b) => LevelRank(a) <= LevelRank(b) ? a : b;
 
     private static int LevelRank(string level) => level switch
     {

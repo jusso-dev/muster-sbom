@@ -8,7 +8,7 @@ using SbomTracker.Api.Serialization;
 
 namespace SbomTracker.Api.Services.Scanners;
 
-internal static class SubprocessRunner
+public static class SubprocessRunner
 {
     public static async Task<(int ExitCode, string StdOut, string StdErr)> RunAsync(
         string binary,
@@ -32,8 +32,34 @@ internal static class SubprocessRunner
 
         var outTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
         var errTask = proc.StandardError.ReadToEndAsync(cts.Token);
-        await proc.WaitForExitAsync(cts.Token);
+        await WaitOrKillAsync(proc, cts.Token);
         return (proc.ExitCode, await outTask, await errTask);
+    }
+
+    /// <summary>
+    /// Waits for exit; on timeout or cancellation kills the whole process tree before rethrowing,
+    /// so a hung git/syft/trivy/osv-scanner never outlives its job slot.
+    /// </summary>
+    public static async Task WaitOrKillAsync(Process proc, CancellationToken ct)
+    {
+        try
+        {
+            await proc.WaitForExitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+                // already exited
+            }
+            using var reap = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try { await proc.WaitForExitAsync(reap.Token); } catch (OperationCanceledException) { }
+            throw;
+        }
     }
 
     public static async Task<bool> CheckBinaryExistsAsync(string binary, string versionArg, CancellationToken ct)

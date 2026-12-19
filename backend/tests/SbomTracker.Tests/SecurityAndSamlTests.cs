@@ -70,7 +70,12 @@ public sealed class SecurityAndSamlTests
               <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success" /></samlp:Status>
               <saml:Assertion ID="_assert_1" Version="2.0" IssueInstant="{now:yyyy-MM-ddTHH:mm:ssZ}">
                 <saml:Issuer>https://sts.windows.net/test-tenant/</saml:Issuer>
-                <saml:Subject><saml:NameID>jane.doe@contoso.com</saml:NameID></saml:Subject>
+                <saml:Subject>
+                  <saml:NameID>jane.doe@contoso.com</saml:NameID>
+                  <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+                    <saml:SubjectConfirmationData InResponseTo="_req_123" NotOnOrAfter="{now.AddMinutes(5):yyyy-MM-ddTHH:mm:ssZ}" Recipient="https://sbom.contoso.com/api/auth/saml/acs" />
+                  </saml:SubjectConfirmation>
+                </saml:Subject>
                 <saml:Conditions NotBefore="{now.AddMinutes(-1):yyyy-MM-ddTHH:mm:ssZ}" NotOnOrAfter="{now.AddMinutes(10):yyyy-MM-ddTHH:mm:ssZ}">
                   <saml:AudienceRestriction><saml:Audience>https://sbom.contoso.com/saml/metadata</saml:Audience></saml:AudienceRestriction>
                 </saml:Conditions>
@@ -113,5 +118,35 @@ public sealed class SecurityAndSamlTests
         // Invalid InResponseTo must be rejected
         Assert.Throws<InvalidOperationException>(() =>
             samlSvc.ValidateSamlResponse(base64Signed, settings, expectedInResponseToValid: false));
+
+        // The trusted InResponseTo and assertion ID come from the signed assertion
+        Assert.Equal("_req_123", parsed.InResponseTo);
+        Assert.Equal("_assert_1", parsed.AssertionId);
+        Assert.True(parsed.AssertionExpiresAt > now);
+
+        // Audit F-7453fef08e / F-73468e3aac: an attacker rewriting the UNSIGNED Response InResponseTo
+        // (to a request ID they started) must be rejected, because it no longer matches the signed SCD.
+        // Only the (unsigned) Response root attribute is followed by '>'; the signed SCD attribute is unchanged.
+        var reboundXml = doc.OuterXml.Replace("InResponseTo=\"_req_123\">", "InResponseTo=\"_attacker_req\">", StringComparison.Ordinal);
+        Assert.NotEqual(doc.OuterXml, reboundXml);
+        Assert.Throws<InvalidOperationException>(() =>
+            samlSvc.ValidateSamlResponse(Convert.ToBase64String(Encoding.UTF8.GetBytes(reboundXml)), settings));
+
+        // Recipient must be our ACS URL
+        var wrongAcs = settings with { AcsUrl = "https://other-sp.example/acs" };
+        Assert.Throws<InvalidOperationException>(() => samlSvc.ValidateSamlResponse(base64Signed, wrongAcs));
+
+        // Expired SubjectConfirmationData must be rejected
+        Assert.Throws<InvalidOperationException>(() =>
+            samlSvc.ValidateSamlResponse(base64Signed, settings, now.AddMinutes(5 + 5 + 1))); // SCD NotOnOrAfter + 5 min skew
+    }
+
+    [Fact]
+    public async Task SamlAssertionReplayCache_RejectsSecondUse()
+    {
+        var store = new InMemorySbomStore();
+        var exp = DateTimeOffset.UtcNow.AddMinutes(10);
+        Assert.True(await store.TryConsumeSamlAssertionIdAsync("_assert_1", exp));
+        Assert.False(await store.TryConsumeSamlAssertionIdAsync("_assert_1", exp));
     }
 }

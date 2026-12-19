@@ -16,7 +16,9 @@ public sealed record SamlAssertionResult(
     string? InResponseTo,
     IReadOnlyList<string> GroupObjectIds,
     bool HasGroupOverage,
-    string? OverageLink);
+    string? OverageLink,
+    string AssertionId = "",
+    DateTimeOffset AssertionExpiresAt = default);
 
 /// <summary>
 /// AOT-safe SAML 2.0 Service Provider for Microsoft Entra ID:
@@ -163,10 +165,30 @@ public sealed class Saml2Service(ISecretProtector secretProtector)
         return $"{settings.IdpSloUrl}{sep}SAMLRequest={Uri.EscapeDataString(encoded)}";
     }
 
+    /// <summary>
+    /// Back-compat overload: rejects a solicited response when the caller could not match a pending request.
+    /// </summary>
     public SamlAssertionResult ValidateSamlResponse(
         string samlResponseBase64,
         SamlSettingsRecord settings,
         bool expectedInResponseToValid,
+        DateTimeOffset? nowOverride = null)
+    {
+        var result = ValidateSamlResponse(samlResponseBase64, settings, nowOverride);
+        if (result.InResponseTo is not null && !expectedInResponseToValid)
+            throw new InvalidOperationException("SAML InResponseTo does not match a pending AuthnRequest or has expired.");
+        return result;
+    }
+
+    /// <summary>
+    /// Validates signature, issuer, Conditions and the Bearer SubjectConfirmation. Returns the InResponseTo value
+    /// that the signature covers (SubjectConfirmationData when the Assertion is signed, the Response attribute when
+    /// the Response is signed). The caller MUST consume exactly that request ID (one-time) and record AssertionId
+    /// in a replay cache until AssertionExpiresAt.
+    /// </summary>
+    public SamlAssertionResult ValidateSamlResponse(
+        string samlResponseBase64,
+        SamlSettingsRecord settings,
         DateTimeOffset? nowOverride = null)
     {
         if (string.IsNullOrWhiteSpace(settings.IdpSigningCertPem))
@@ -190,18 +212,6 @@ public sealed class Saml2Service(ISecretProtector secretProtector)
         var statusValue = statusCodeEl?.GetAttribute("Value");
         if (!string.Equals(statusValue, "urn:oasis:names:tc:SAML:2.0:status:Success", StringComparison.Ordinal))
             throw new InvalidOperationException($"SAML authentication failed with status: {statusValue}");
-
-        // Check InResponseTo (SP-initiated vs IdP-initiated)
-        var inResponseTo = responseEl.GetAttribute("InResponseTo");
-        if (!string.IsNullOrEmpty(inResponseTo))
-        {
-            if (!expectedInResponseToValid)
-                throw new InvalidOperationException("SAML InResponseTo does not match a pending AuthnRequest or has expired.");
-        }
-        else if (!settings.AllowIdpInitiated)
-        {
-            throw new InvalidOperationException("IdP-initiated SAML login is disabled by policy.");
-        }
 
         // Load IdP signing cert(s)
         using var idpCert = X509Certificate2.CreateFromPem(settings.IdpSigningCertPem);
@@ -228,9 +238,13 @@ public sealed class Saml2Service(ISecretProtector secretProtector)
 
         var now = nowOverride ?? DateTimeOffset.UtcNow;
 
-        // Validate Conditions (NotBefore, NotOnOrAfter, AudienceRestriction)
-        var conditionsEl = FindDirectChild(assertionEl, "Conditions", SamlAssertionNs);
-        if (conditionsEl is not null)
+        // Validate Conditions (NotBefore, NotOnOrAfter, AudienceRestriction) — all required.
+        var conditionsEl = FindDirectChild(assertionEl, "Conditions", SamlAssertionNs)
+            ?? throw new InvalidOperationException("SAML assertion has no Conditions element.");
+        if (string.IsNullOrEmpty(conditionsEl.GetAttribute("NotOnOrAfter")))
+            throw new InvalidOperationException("SAML assertion Conditions has no NotOnOrAfter.");
+        if (FindDirectChild(conditionsEl, "AudienceRestriction", SamlAssertionNs) is null)
+            throw new InvalidOperationException("SAML assertion has no AudienceRestriction.");
         {
             var notBeforeStr = conditionsEl.GetAttribute("NotBefore");
             if (!string.IsNullOrEmpty(notBeforeStr) && DateTimeOffset.TryParse(notBeforeStr, out var notBefore))
@@ -252,7 +266,7 @@ public sealed class Saml2Service(ISecretProtector secretProtector)
                 var audiences = FindDirectChildren(audienceRestriction, "Audience", SamlAssertionNs)
                     .Select(a => a.InnerText.Trim())
                     .ToList();
-                if (audiences.Count > 0 && !audiences.Contains(settings.EntityId, StringComparer.Ordinal))
+                if (audiences.Count == 0 || !audiences.Contains(settings.EntityId, StringComparer.Ordinal))
                     throw new InvalidOperationException($"SAML Audience restriction mismatch. Expected '{settings.EntityId}'.");
             }
         }
@@ -260,6 +274,47 @@ public sealed class Saml2Service(ISecretProtector secretProtector)
         // Subject / NameID
         var subjectEl = FindDirectChild(assertionEl, "Subject", SamlAssertionNs);
         var nameId = FindDirectChild(subjectEl, "NameID", SamlAssertionNs)?.InnerText.Trim() ?? string.Empty;
+
+        // Bearer SubjectConfirmation: Recipient must be our ACS and NotOnOrAfter must hold.
+        var bearer = FindDirectChildren(subjectEl ?? assertionEl, "SubjectConfirmation", SamlAssertionNs)
+            .FirstOrDefault(sc => sc.GetAttribute("Method") == "urn:oasis:names:tc:SAML:2.0:cm:bearer")
+            ?? throw new InvalidOperationException("SAML assertion has no bearer SubjectConfirmation.");
+        var scd = FindDirectChild(bearer, "SubjectConfirmationData", SamlAssertionNs)
+            ?? throw new InvalidOperationException("SAML bearer SubjectConfirmation has no SubjectConfirmationData.");
+        var recipient = scd.GetAttribute("Recipient");
+        if (string.IsNullOrEmpty(recipient) || !string.Equals(recipient.Trim(), settings.AcsUrl.Trim(), StringComparison.Ordinal))
+            throw new InvalidOperationException("SAML SubjectConfirmationData Recipient does not match this ACS URL.");
+        var scdNotOnOrAfterStr = scd.GetAttribute("NotOnOrAfter");
+        if (string.IsNullOrEmpty(scdNotOnOrAfterStr) || !DateTimeOffset.TryParse(scdNotOnOrAfterStr, out var scdNotOnOrAfter))
+            throw new InvalidOperationException("SAML SubjectConfirmationData has no valid NotOnOrAfter.");
+        if (now - ClockSkew >= scdNotOnOrAfter)
+            throw new InvalidOperationException("SAML SubjectConfirmationData has expired.");
+
+        // InResponseTo bound by the signature: inside the signed Assertion, or on the signed Response.
+        var scdInResponseTo = scd.GetAttribute("InResponseTo");
+        var responseInResponseTo = responseEl.GetAttribute("InResponseTo");
+        string inResponseTo;
+        if (assertionSigValid)
+        {
+            inResponseTo = scdInResponseTo;
+            // An unsigned Response attribute may not claim a different (or any extra) request.
+            if (!string.IsNullOrEmpty(responseInResponseTo) && responseInResponseTo != scdInResponseTo)
+                throw new InvalidOperationException("SAML Response InResponseTo does not match the signed SubjectConfirmationData.");
+        }
+        else
+        {
+            inResponseTo = responseInResponseTo;
+            if (!string.IsNullOrEmpty(scdInResponseTo) && scdInResponseTo != responseInResponseTo)
+                throw new InvalidOperationException("SAML SubjectConfirmationData InResponseTo does not match the Response.");
+        }
+        if (string.IsNullOrEmpty(inResponseTo) && !settings.AllowIdpInitiated)
+            throw new InvalidOperationException("IdP-initiated SAML login is disabled by policy.");
+
+        var assertionId = assertionEl.GetAttribute("ID");
+        if (string.IsNullOrWhiteSpace(assertionId))
+            throw new InvalidOperationException("SAML assertion has no ID.");
+        var conditionsNotOnOrAfter = DateTimeOffset.Parse(conditionsEl.GetAttribute("NotOnOrAfter"));
+        var assertionExpiresAt = (conditionsNotOnOrAfter > scdNotOnOrAfter ? conditionsNotOnOrAfter : scdNotOnOrAfter) + ClockSkew;
 
         // AuthnStatement / SessionIndex
         var authnStmt = FindDirectChild(assertionEl, "AuthnStatement", SamlAssertionNs);
@@ -308,7 +363,7 @@ public sealed class Saml2Service(ISecretProtector secretProtector)
             oid, email, displayName, nameId,
             string.IsNullOrWhiteSpace(sessionIndex) ? null : sessionIndex,
             string.IsNullOrWhiteSpace(inResponseTo) ? null : inResponseTo,
-            groups, hasOverage, overageLink);
+            groups, hasOverage, overageLink, assertionId, assertionExpiresAt);
     }
 
     private static string? GetFirstClaim(Dictionary<string, List<string>> claims, string key) =>

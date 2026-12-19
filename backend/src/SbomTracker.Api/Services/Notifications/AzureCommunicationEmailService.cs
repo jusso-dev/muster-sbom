@@ -109,6 +109,43 @@ public sealed class AzureCommunicationEmailClient(IHttpClientFactory httpClientF
         var opId = parsed?.Id ?? (resp.Headers.TryGetValues("x-ms-request-id", out var vals) ? vals.FirstOrDefault() : null);
         return (true, opId, null);
     }
+
+    public async Task<(bool Ok, string Status, string? Error)> WaitForOperationAsync(
+        string endpointUrl,
+        string accessKey,
+        string operationId,
+        TimeSpan? timeout = null,
+        CancellationToken ct = default)
+    {
+        var deadline = DateTimeOffset.UtcNow + (timeout ?? TimeSpan.FromSeconds(45));
+        var uri = new Uri($"{endpointUrl.TrimEnd('/')}/emails/operations/{Uri.EscapeDataString(operationId)}?api-version={ApiVersion}");
+        var client = httpClientFactory.CreateClient("notifications");
+
+        while (DateTimeOffset.UtcNow < deadline && !ct.IsCancellationRequested)
+        {
+            var (dateHeader, contentHash, authHeader) = ComputeHmacAuthHeaders("GET", uri, "", accessKey);
+            using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+            req.Headers.Add("x-ms-date", dateHeader);
+            req.Headers.Add("x-ms-content-sha256", contentHash);
+            req.Headers.TryAddWithoutValidation("Authorization", authHeader);
+
+            using var resp = await client.SendAsync(req, ct);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
+                return (false, "Failed", $"ACS Status HTTP {(int)resp.StatusCode}: {body}");
+
+            var parsed = JsonSerializer.Deserialize(body, AppJsonSerializerContext.Default.AcsSendEmailResponse);
+            var status = parsed?.Status ?? "Unknown";
+            if (status.Equals("Succeeded", StringComparison.OrdinalIgnoreCase))
+                return (true, status, null);
+            if (status.Equals("Failed", StringComparison.OrdinalIgnoreCase) || status.Equals("Canceled", StringComparison.OrdinalIgnoreCase))
+                return (false, status, body);
+
+            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+        }
+
+        return (true, "Running", null);
+    }
 }
 
 public static class EmailTemplateRenderer

@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="src/SbomTracker.Api/SbomTracker.Api.csproj" />
+  <Project Path="src/Muster.Cli/Muster.Cli.csproj" />
   <Project Path="src/SbomTracker.Functions/SbomTracker.Functions.csproj" />
   <Project Path="tests/SbomTracker.Tests/SbomTracker.Tests.csproj" />
 </Solution>

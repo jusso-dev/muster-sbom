@@ -23,13 +23,18 @@ jobs:
       - name: Restore & Run Unit/Integration Tests
         run: dotnet test backend/SbomTracker.slnx -c Release --verbosity normal
 
-      - name: Verify Native AOT Publish (zero trim/AOT warnings)
+      - name: Verify Native AOT Publish (API + Standalone CLI, zero trim/AOT warnings)
         run: |
           dotnet publish backend/src/SbomTracker.Api/SbomTracker.Api.csproj \
             -c Release \
             -o backend/publish-aot \
             /p:TreatWarningsAsErrors=true
-          ls -lh backend/publish-aot/SbomTracker.Api
+          dotnet publish backend/src/Muster.Cli/Muster.Cli.csproj \
+            -c Release \
+            -o backend/publish-cli \
+            /p:TreatWarningsAsErrors=true
+          ls -lh backend/publish-aot/SbomTracker.Api backend/publish-cli/muster
+          backend/publish-cli/muster --help
 
   frontend:
     name: React TypeScript Tests & Vite Build

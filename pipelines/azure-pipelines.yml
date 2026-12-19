@@ -40,10 +40,11 @@ stages:
             inputs:
               packageType: sdk
               version: 11.0.x
+              includePreviewVersions: true
           - script: |
               sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
-              dotnet publish backend/src/SbomTracker.Api/SbomTracker.Api.csproj -c Release -o $(Build.ArtifactStagingDirectory)/muster-cli
-            displayName: "Publish Muster Native AOT CLI"
+              dotnet publish backend/src/Muster.Cli/Muster.Cli.csproj -c Release -o $(Build.ArtifactStagingDirectory)/muster-cli /p:TreatWarningsAsErrors=true
+            displayName: "Publish Standalone Muster Native AOT CLI"
           - publish: $(Build.ArtifactStagingDirectory)/muster-cli
             artifact: muster-cli
 
@@ -57,8 +58,8 @@ stages:
           - download: current
             artifact: muster-cli
           - script: |
-              chmod +x $(Pipeline.Workspace)/muster-cli/SbomTracker.Api
-              $(Pipeline.Workspace)/muster-cli/SbomTracker.Api scan \
+              chmod +x $(Pipeline.Workspace)/muster-cli/muster
+              $(Pipeline.Workspace)/muster-cli/muster scan \
                 --path "$(Build.SourcesDirectory)" \
                 --repo "$(Build.Repository.Name)" \
                 --project "$(System.TeamProject)" \
@@ -69,8 +70,11 @@ stages:
                 --out-csv "$(Build.ArtifactStagingDirectory)/findings.csv" \
                 --out-html "$(Build.ArtifactStagingDirectory)/sbom-summary.html" \
                 --portal-url "$(MUSTER_PORTAL_URL)" \
+                --always-email \
+                --wait-email \
+                --fail-on-email-error \
                 --fail-on-kev
-            displayName: "Run Muster SBOM Scan & ACS Alerting"
+            displayName: "Run Muster Standalone CLI Scan & ACS Alerting"
             env:
               ACS_CONNECTION_STRING: $(ACS_CONNECTION_STRING)
               ACS_SENDER_ADDRESS: $(ACS_SENDER_ADDRESS)
@@ -89,8 +93,8 @@ stages:
           - download: current
             artifact: muster-cli
           - script: |
-              chmod +x $(Pipeline.Workspace)/muster-cli/SbomTracker.Api
-              $(Pipeline.Workspace)/muster-cli/SbomTracker.Api send-reminders --weekly-digest
+              chmod +x $(Pipeline.Workspace)/muster-cli/muster
+              $(Pipeline.Workspace)/muster-cli/muster send-reminders --weekly-digest
             displayName: "Send Weekly Team MTTR & Outstanding Remediation Digest via ACS"
             env:
               DATABASE_URL: $(DATABASE_URL)

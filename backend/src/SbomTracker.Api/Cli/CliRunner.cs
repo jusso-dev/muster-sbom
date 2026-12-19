@@ -26,10 +26,16 @@ namespace SbomTracker.Api.Cli;
 public static class CliRunner
 {
     public static bool IsCliInvocation(string[] args) =>
-        args.Length > 0 && args[0].ToLowerInvariant() is "scan" or "send-reminders" or "poll-and-scan" or "help" or "--help" or "-h";
+        args.Length > 0 && args[0].ToLowerInvariant() is "scan" or "send-email" or "send-reminders" or "poll-and-scan" or "help" or "--help" or "-h";
 
     public static async Task<int> RunAsync(string[] args, CancellationToken ct = default)
     {
+        if (args.Length == 0)
+        {
+            PrintUsage();
+            return 0;
+        }
+
         var cmd = args[0].ToLowerInvariant();
         if (cmd is "help" or "--help" or "-h")
         {
@@ -39,6 +45,9 @@ public static class CliRunner
 
         if (cmd == "scan")
             return await RunStandaloneScanAsync(args[1..], ct);
+
+        if (cmd == "send-email")
+            return await RunStandaloneSendEmailAsync(args[1..], ct);
 
         if (cmd == "send-reminders")
             return await RunDatabaseRemindersAsync(args[1..], ct);
@@ -191,6 +200,8 @@ public static class CliRunner
         var acsSender = opts.GetValueOrDefault("acs-sender") ?? Environment.GetEnvironmentVariable("ACS_SENDER_ADDRESS") ?? "";
         var emailTo = opts.GetValueOrDefault("email-to") ?? Environment.GetEnvironmentVariable("MUSTER_EMAIL_TO") ?? "";
         var alwaysEmail = opts.ContainsKey("always-email");
+        var waitEmail = opts.ContainsKey("wait-email");
+        var failOnEmailError = opts.ContainsKey("fail-on-email-error");
 
         if (!string.IsNullOrWhiteSpace(acsConnStr) && !string.IsNullOrWhiteSpace(acsSender) && !string.IsNullOrWhiteSpace(emailTo) && (findings.Count > 0 || alwaysEmail))
         {
@@ -201,9 +212,9 @@ public static class CliRunner
                 kevCount > 0
                     ? "[URGENT KEV] {{project_name}}/{{repo_name}}: {{kev_count}} KEV / {{open_count}} findings in pipeline"
                     : "[Muster Pipeline] {{project_name}}/{{repo_name}}: {{open_count}} findings detected",
-                kevCount > 0 ? "Pipeline KEV Security Alert" : "Pipeline SBOM Scan Summary",
-                "<p>Automated Azure DevOps pipeline scan for <strong>{{project_name}} / {{repo_name}}</strong> found <strong>{{open_count}}</strong> vulnerability findings (<strong>{{kev_count}} CISA KEV</strong>).</p>{{findings_table}}",
-                "Sent by Muster .NET 11 CLI via Azure Communication Services",
+                opts.GetValueOrDefault("template-title") ?? (kevCount > 0 ? "Pipeline KEV Security Alert" : "Pipeline SBOM Scan Summary"),
+                "<p>Automated Azure DevOps pipeline scan for <strong>{{project_name}} / {{repo_name}}</strong> (<code>{{branch}}</code> @ <code>{{commit}}</code>) found <strong>{{open_count}}</strong> vulnerability findings (<strong>{{kev_count}} CISA KEV</strong>).</p>{{findings_table}}",
+                opts.GetValueOrDefault("template-footer") ?? "Sent by Muster .NET 11 Native AOT CLI via Azure Communication Services",
                 opts.GetValueOrDefault("primary-color") ?? (kevCount > 0 ? "#991B1B" : "#4F46E5"),
                 opts.GetValueOrDefault("accent-color") ?? "#22D3EE",
                 "#0F172A", "",
@@ -215,6 +226,8 @@ public static class CliRunner
                 ["team_name"] = teamName,
                 ["project_name"] = projectName,
                 ["repo_name"] = repoName,
+                ["branch"] = branch,
+                ["commit"] = commitSha.Length > 8 ? commitSha[..8] : commitSha,
                 ["open_count"] = findings.Count.ToString(),
                 ["kev_count"] = kevCount.ToString(),
                 ["overdue_count"] = "0",
@@ -227,9 +240,24 @@ public static class CliRunner
             var (subj, html, plain) = EmailTemplateRenderer.Render(tpl, vars, findings);
             var acsClient = new AzureCommunicationEmailClient(new SimpleHttpClientFactory());
             var (ok, msgId, err) = await acsClient.SendAsync(ep, key, acsSender, recipients, subj, html, plain, ct);
-            Console.WriteLine(ok
-                ? $"[muster-cli] Sent ACS email to {string.Join(", ", recipients)} (ID: {msgId})."
-                : $"[muster-cli] ACS email failed: {err}");
+            if (ok && waitEmail && !string.IsNullOrWhiteSpace(msgId))
+            {
+                var (wOk, status, wErr) = await acsClient.WaitForOperationAsync(ep, key, msgId, TimeSpan.FromSeconds(45), ct);
+                Console.WriteLine($"[muster-cli] ACS email delivery status for {msgId}: {status}{(wErr is not null ? $" ({wErr})" : "")}");
+                if (!wOk) { ok = false; err = wErr ?? status; }
+            }
+            else
+            {
+                Console.WriteLine(ok
+                    ? $"[muster-cli] Sent ACS email to {string.Join(", ", recipients)} (Operation ID: {msgId})."
+                    : $"[muster-cli] ACS email failed: {err}");
+            }
+
+            if (!ok && failOnEmailError)
+            {
+                Console.Error.WriteLine($"[muster-cli] Failing due to --fail-on-email-error: {err}");
+                return 3;
+            }
         }
 
         // Enforce pipeline quality gates
@@ -249,6 +277,53 @@ public static class CliRunner
             }
         }
 
+        return 0;
+    }
+
+    private static async Task<int> RunStandaloneSendEmailAsync(string[] args, CancellationToken ct)
+    {
+        var opts = ParseFlags(args);
+        var acsConnStr = opts.GetValueOrDefault("acs-connection-string") ?? Environment.GetEnvironmentVariable("ACS_CONNECTION_STRING") ?? "";
+        var acsSender = opts.GetValueOrDefault("acs-sender") ?? Environment.GetEnvironmentVariable("ACS_SENDER_ADDRESS") ?? "";
+        var emailTo = opts.GetValueOrDefault("to") ?? opts.GetValueOrDefault("email-to") ?? Environment.GetEnvironmentVariable("MUSTER_EMAIL_TO") ?? "";
+        var subject = opts.GetValueOrDefault("subject") ?? "[Muster CLI] Azure Communication Services Verification";
+        var title = opts.GetValueOrDefault("template-title") ?? "Muster Security Notification";
+        var body = opts.GetValueOrDefault("body") ?? "<p>This is a live themed email sent directly from the standalone <strong>Muster .NET 11 Native AOT CLI</strong> using Azure Communication Services.</p>";
+        var tone = opts.GetValueOrDefault("tone") ?? "Executive";
+        var primaryColor = opts.GetValueOrDefault("primary-color") ?? "#4F46E5";
+        var accentColor = opts.GetValueOrDefault("accent-color") ?? "#22D3EE";
+        var waitEmail = opts.ContainsKey("wait-email");
+
+        if (string.IsNullOrWhiteSpace(acsConnStr) || string.IsNullOrWhiteSpace(acsSender) || string.IsNullOrWhiteSpace(emailTo))
+        {
+            Console.Error.WriteLine("[muster-cli] Required: ACS_CONNECTION_STRING (or --acs-connection-string), ACS_SENDER_ADDRESS (or --acs-sender), and --to (or MUSTER_EMAIL_TO).");
+            return 1;
+        }
+
+        var (ep, key) = AzureCommunicationEmailClient.ParseConnectionString(acsConnStr);
+        var recipients = emailTo.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+        var tpl = new EmailTemplateRecord(
+            Guid.Empty, "cli-direct", "CLI Direct Email", "Custom",
+            subject, title, body,
+            opts.GetValueOrDefault("template-footer") ?? "Sent by Muster .NET 11 Native AOT CLI via Azure Communication Services",
+            primaryColor, accentColor, "#0F172A", "", tone, false, DateTimeOffset.UtcNow);
+
+        var (subj, html, plain) = EmailTemplateRenderer.Render(tpl, new Dictionary<string, string>(), null);
+        var acsClient = new AzureCommunicationEmailClient(new SimpleHttpClientFactory());
+        var (ok, msgId, err) = await acsClient.SendAsync(ep, key, acsSender, recipients, subj, html, plain, ct);
+        if (!ok)
+        {
+            Console.Error.WriteLine($"[muster-cli] ACS send failed: {err}");
+            return 1;
+        }
+
+        Console.WriteLine($"[muster-cli] ACS email accepted (Operation ID: {msgId}) -> {string.Join(", ", recipients)}");
+        if (waitEmail && !string.IsNullOrWhiteSpace(msgId))
+        {
+            var (wOk, status, wErr) = await acsClient.WaitForOperationAsync(ep, key, msgId, TimeSpan.FromSeconds(45), ct);
+            Console.WriteLine($"[muster-cli] ACS delivery status: {status}{(wErr is not null ? $" ({wErr})" : "")}");
+            return wOk ? 0 : 1;
+        }
         return 0;
     }
 
@@ -387,21 +462,23 @@ public static class CliRunner
     private static void PrintUsage()
     {
         Console.WriteLine("""
-            Muster (.NET 11 Native AOT) — Web Server & Azure DevOps Pipeline CLI
+            Muster (.NET 11 Native AOT) — Standalone CLI & Azure DevOps Pipeline Runner
 
-            Web Server Mode (default, no subcommand):
-              SbomTracker.Api
+            Subcommands:
+              muster scan --path <dir> [--repo <name>] [--project <name>] [--branch <name>] [--commit <sha>]
+                          [--out-cdx sbom.cdx.json] [--out-spdx sbom.spdx.json]
+                          [--out-csv findings.csv] [--out-html sbom-summary.html]
+                          [--fail-on-kev] [--fail-on-severity Critical|High]
+                          [--acs-connection-string <cs>] [--acs-sender <addr>]
+                          [--email-to <a@b.com,c@d.com>] [--always-email] [--wait-email]
+                          [--fail-on-email-error] [--tone Urgent|Firm|Friendly|Executive]
+                          [--primary-color #hex] [--accent-color #hex] [--offline]
 
-            CLI / Pipeline Subcommands:
-              SbomTracker.Api scan --path <dir> [--repo <name>] [--project <name>]
-                                   [--out-cdx sbom.cdx.json] [--out-spdx sbom.spdx.json]
-                                   [--out-csv findings.csv] [--out-html sbom-summary.html]
-                                   [--fail-on-kev] [--fail-on-severity Critical|High]
-                                   [--acs-connection-string <cs>] [--acs-sender <addr>]
-                                   [--email-to <a@b.com,c@d.com>] [--always-email] [--offline]
+              muster send-email --to <a@b.com> [--subject <text>] [--body <html>]
+                                [--tone Urgent|Firm|Friendly|Executive] [--wait-email]
 
-              SbomTracker.Api poll-and-scan [--force]
-              SbomTracker.Api send-reminders [--weekly-digest]
+              muster poll-and-scan [--force]
+              muster send-reminders [--weekly-digest]
             """);
     }
 

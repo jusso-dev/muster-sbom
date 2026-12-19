@@ -102,11 +102,11 @@ public sealed partial class PostgresSbomStore
                 INSERT INTO threat_intel_entries (cve_id, source, title, description, severity, cvss_v3_score, cvss_v4_score,
                     epss_score, epss_percentile, is_kev, kev_date_added, kev_due_date, kev_ransomware_use,
                     pwn_watch_active, pwn_watch_url, pwn_watch_summary, cve_now_trending, cve_now_url,
-                    affected_purls_json, fixed_versions_json, references_json, raw_json, updated_at)
+                    affected_purls_json, fixed_versions_json, references_json, raw_json, updated_at, published_at)
                 VALUES (@cve, @source, @title, @desc, @sev, @cvss3, @cvss4,
                     @epss, @epssPct, @isKev, @kevAdded, @kevDue, @kevRansom,
                     @pwnActive, @pwnUrl, @pwnSummary, @cveNow, @cveNowUrl,
-                    @purls, @fixed, @refs, @raw, NOW())
+                    @purls, @fixed, @refs, @raw, NOW(), @publishedAt)
                 ON CONFLICT (cve_id, source) DO UPDATE SET
                     title = EXCLUDED.title,
                     description = EXCLUDED.description,
@@ -128,6 +128,7 @@ public sealed partial class PostgresSbomStore
                     fixed_versions_json = EXCLUDED.fixed_versions_json,
                     references_json = EXCLUDED.references_json,
                     raw_json = EXCLUDED.raw_json,
+                    published_at = LEAST(threat_intel_entries.published_at, EXCLUDED.published_at),
                     updated_at = NOW()
                 """;
             cmd.Parameters.AddWithValue("cve", e.CveId);
@@ -152,6 +153,7 @@ public sealed partial class PostgresSbomStore
             AddJsonb(cmd, "fixed", SerializeStringList(e.FixedVersions));
             AddJsonb(cmd, "refs", SerializeStringList(e.References));
             AddJsonb(cmd, "raw", e.RawJson);
+            cmd.Parameters.Add(new NpgsqlParameter("publishedAt", NpgsqlTypes.NpgsqlDbType.TimestampTz) { Value = (object?)e.PublishedAt ?? DBNull.Value });
             await cmd.ExecuteNonQueryAsync(ct);
         }
         await tx.CommitAsync(ct);
@@ -167,7 +169,7 @@ public sealed partial class PostgresSbomStore
             SELECT id, cve_id, source, title, description, severity, cvss_v3_score, cvss_v4_score,
                    epss_score, epss_percentile, is_kev, kev_date_added, kev_due_date, kev_ransomware_use,
                    pwn_watch_active, pwn_watch_url, pwn_watch_summary, cve_now_trending, cve_now_url,
-                   affected_purls_json::text, fixed_versions_json::text, references_json::text, raw_json::text, updated_at
+                   affected_purls_json::text, fixed_versions_json::text, references_json::text, raw_json::text, updated_at, published_at
             FROM threat_intel_entries WHERE cve_id = ANY(@cves)
             """;
         var p = cmd.Parameters.Add("cves", NpgsqlDbType.Array | NpgsqlDbType.Text);
@@ -186,7 +188,7 @@ public sealed partial class PostgresSbomStore
             SELECT id, cve_id, source, title, description, severity, cvss_v3_score, cvss_v4_score,
                    epss_score, epss_percentile, is_kev, kev_date_added, kev_due_date, kev_ransomware_use,
                    pwn_watch_active, pwn_watch_url, pwn_watch_summary, cve_now_trending, cve_now_url,
-                   affected_purls_json::text, fixed_versions_json::text, references_json::text, raw_json::text, updated_at
+                   affected_purls_json::text, fixed_versions_json::text, references_json::text, raw_json::text, updated_at, published_at
             FROM threat_intel_entries
             """;
         await using var r = await cmd.ExecuteReaderAsync(ct);
@@ -205,7 +207,10 @@ public sealed partial class PostgresSbomStore
                    severity, cvss_score, epss_score, epss_percentile, is_kev, kev_date_added, kev_due_date,
                    kev_ransomware_use, pwn_watch_active, pwn_watch_url, cve_now_active, cve_now_url,
                    priority_score, status, assigned_team_id, assigned_user_id, sla_due_at,
-                   risk_acceptance_reason, risk_approved_by, risk_expires_at, first_seen_at, last_seen_at, updated_at, resolved_at
+                   risk_acceptance_reason, risk_approved_by, risk_expires_at, first_seen_at, last_seen_at, updated_at, resolved_at,
+                   disclosed_at, acknowledged_at, acknowledged_by,
+                   resolution_claimed_at, resolution_claimed_by, verification_state, verification_method,
+                   verified_at, verified_by, verification_note, resolution_claim_commit
             FROM vulnerability_findings ORDER BY priority_score DESC, updated_at DESC
             """;
         await using var r = await cmd.ExecuteReaderAsync(ct);
@@ -223,7 +228,10 @@ public sealed partial class PostgresSbomStore
                    severity, cvss_score, epss_score, epss_percentile, is_kev, kev_date_added, kev_due_date,
                    kev_ransomware_use, pwn_watch_active, pwn_watch_url, cve_now_active, cve_now_url,
                    priority_score, status, assigned_team_id, assigned_user_id, sla_due_at,
-                   risk_acceptance_reason, risk_approved_by, risk_expires_at, first_seen_at, last_seen_at, updated_at, resolved_at
+                   risk_acceptance_reason, risk_approved_by, risk_expires_at, first_seen_at, last_seen_at, updated_at, resolved_at,
+                   disclosed_at, acknowledged_at, acknowledged_by,
+                   resolution_claimed_at, resolution_claimed_by, verification_state, verification_method,
+                   verified_at, verified_by, verification_note, resolution_claim_commit
             FROM vulnerability_findings WHERE id = @id
             """;
         cmd.Parameters.AddWithValue("id", id);
@@ -242,10 +250,12 @@ public sealed partial class PostgresSbomStore
                 severity, cvss_score, epss_score, epss_percentile, is_kev, kev_date_added, kev_due_date,
                 kev_ransomware_use, pwn_watch_active, pwn_watch_url, cve_now_active, cve_now_url,
                 priority_score, status, assigned_team_id, assigned_user_id, sla_due_at,
-                risk_acceptance_reason, risk_approved_by, risk_expires_at, first_seen_at, last_seen_at, updated_at, resolved_at)
+                risk_acceptance_reason, risk_approved_by, risk_expires_at, first_seen_at, last_seen_at, updated_at, resolved_at,
+                disclosed_at, acknowledged_at, acknowledged_by)
             VALUES (@id, @repoId, @snapId, @compId, @cve, @adv, @title, @desc, @purl, @pkgName, @pkgVer, @eco, @fixed, @direct,
                 @sev, @cvss, @epss, @epssPct, @isKev, @kevAdded, @kevDue, @kevRansom, @pwn, @pwnUrl, @cveNow, @cveNowUrl,
-                @prio, @status, @teamId, @userId, @sla, @riskReason, @riskBy, @riskExp, NOW(), NOW(), NOW(), @resolvedAt)
+                @prio, @status, @teamId, @userId, @sla, @riskReason, @riskBy, @riskExp, NOW(), NOW(), NOW(), @resolvedAt,
+                @disclosedAt, @ackAt, @ackBy)
             ON CONFLICT (repository_id, cve_id, package_purl) DO UPDATE SET
                 snapshot_id = EXCLUDED.snapshot_id,
                 component_id = COALESCE(EXCLUDED.component_id, vulnerability_findings.component_id),
@@ -266,6 +276,7 @@ public sealed partial class PostgresSbomStore
                 cve_now_active = EXCLUDED.cve_now_active OR vulnerability_findings.cve_now_active,
                 cve_now_url = COALESCE(EXCLUDED.cve_now_url, vulnerability_findings.cve_now_url),
                 priority_score = EXCLUDED.priority_score,
+                disclosed_at = LEAST(vulnerability_findings.disclosed_at, EXCLUDED.disclosed_at),
                 last_seen_at = NOW(),
                 updated_at = NOW()
             RETURNING id, repository_id, snapshot_id, component_id, cve_id, advisory_id, title, description,
@@ -273,7 +284,10 @@ public sealed partial class PostgresSbomStore
                       severity, cvss_score, epss_score, epss_percentile, is_kev, kev_date_added, kev_due_date,
                       kev_ransomware_use, pwn_watch_active, pwn_watch_url, cve_now_active, cve_now_url,
                       priority_score, status, assigned_team_id, assigned_user_id, sla_due_at,
-                      risk_acceptance_reason, risk_approved_by, risk_expires_at, first_seen_at, last_seen_at, updated_at, resolved_at
+                      risk_acceptance_reason, risk_approved_by, risk_expires_at, first_seen_at, last_seen_at, updated_at, resolved_at,
+                      disclosed_at, acknowledged_at, acknowledged_by,
+                      resolution_claimed_at, resolution_claimed_by, verification_state, verification_method,
+                      verified_at, verified_by, verification_note, resolution_claim_commit
             """;
         BindFindingParams(cmd, f, id);
         await using var r = await cmd.ExecuteReaderAsync(ct);
@@ -292,10 +306,54 @@ public sealed partial class PostgresSbomStore
                 pwn_watch_active = @pwn, pwn_watch_url = @pwnUrl, cve_now_active = @cveNow, cve_now_url = @cveNowUrl,
                 priority_score = @prio, status = @status, assigned_team_id = @teamId, assigned_user_id = @userId,
                 sla_due_at = @sla, risk_acceptance_reason = @riskReason, risk_approved_by = @riskBy,
-                risk_expires_at = @riskExp, resolved_at = @resolvedAt, updated_at = NOW()
+                risk_expires_at = @riskExp, resolved_at = @resolvedAt,
+                disclosed_at = LEAST(disclosed_at, @disclosedAt),
+                acknowledged_at = COALESCE(acknowledged_at, @ackAt),
+                acknowledged_by = COALESCE(acknowledged_by, @ackBy),
+                resolution_claimed_at = @claimAt, resolution_claimed_by = @claimBy,
+                verification_state = @verState, verification_method = @verMethod,
+                verified_at = @verAt, verified_by = @verBy, verification_note = @verNote,
+                resolution_claim_commit = @claimCommit,
+                updated_at = NOW()
             WHERE id = @id
             """;
         BindFindingParams(cmd, f, f.Id);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task UpdateFindingIntelAsync(VulnerabilityFindingRecord f, CancellationToken ct = default)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        // Column-scoped on purpose: a long-running feed re-evaluation must never revert a concurrent triage,
+        // reassignment or risk decision (audit X-5cdcc28fa1). SLA only ever moves earlier.
+        cmd.CommandText = """
+            UPDATE vulnerability_findings
+            SET severity = @sev, cvss_score = @cvss, epss_score = @epss, epss_percentile = @epssPct,
+                is_kev = @isKev, kev_date_added = @kevAdded, kev_due_date = @kevDue, kev_ransomware_use = @kevRansom,
+                pwn_watch_active = @pwn, pwn_watch_url = @pwnUrl, cve_now_active = @cveNow, cve_now_url = @cveNowUrl,
+                priority_score = @prio,
+                disclosed_at = LEAST(disclosed_at, @disclosedAt),
+                sla_due_at = CASE WHEN @sla IS NULL THEN sla_due_at
+                                  WHEN sla_due_at IS NULL OR @sla < sla_due_at THEN @sla ELSE sla_due_at END,
+                updated_at = NOW()
+            WHERE id = @id
+            """;
+        BindFindingParams(cmd, f, f.Id);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task ReassignRepositoryFindingsTeamAsync(Guid repoId, Guid? fromTeamId, Guid? toTeamId, CancellationToken ct = default)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE vulnerability_findings SET assigned_team_id = @to, updated_at = NOW()
+            WHERE repository_id = @repo AND assigned_team_id IS NOT DISTINCT FROM @from
+            """;
+        cmd.Parameters.AddWithValue("repo", repoId);
+        cmd.Parameters.Add(new NpgsqlParameter("from", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)fromTeamId ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("to", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)toTeamId ?? DBNull.Value });
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
@@ -533,6 +591,17 @@ public sealed partial class PostgresSbomStore
         cmd.Parameters.AddWithValue("riskBy", (object?)f.RiskApprovedBy ?? DBNull.Value);
         cmd.Parameters.AddWithValue("riskExp", (object?)f.RiskExpiresAt ?? DBNull.Value);
         cmd.Parameters.AddWithValue("resolvedAt", (object?)f.ResolvedAt ?? DBNull.Value);
+        cmd.Parameters.Add(new NpgsqlParameter("disclosedAt", NpgsqlTypes.NpgsqlDbType.TimestampTz) { Value = (object?)f.DisclosedAt ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("ackAt", NpgsqlTypes.NpgsqlDbType.TimestampTz) { Value = (object?)f.AcknowledgedAt ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("ackBy", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)f.AcknowledgedBy ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("claimAt", NpgsqlTypes.NpgsqlDbType.TimestampTz) { Value = (object?)f.ResolutionClaimedAt ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("claimBy", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)f.ResolutionClaimedBy ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("verState", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)f.VerificationState ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("verMethod", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)f.VerificationMethod ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("verAt", NpgsqlTypes.NpgsqlDbType.TimestampTz) { Value = (object?)f.VerifiedAt ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("verBy", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)f.VerifiedBy ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("verNote", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)f.VerificationNote ?? DBNull.Value });
+        cmd.Parameters.Add(new NpgsqlParameter("claimCommit", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)f.ResolutionClaimCommit ?? DBNull.Value });
     }
 
     private static ThreatIntelFeedRecord ReadFeed(NpgsqlDataReader r) => new(
@@ -556,7 +625,8 @@ public sealed partial class PostgresSbomStore
         DeserializeStringList(r.GetString(20)),
         DeserializeStringList(r.GetString(21)),
         r.GetString(22),
-        r.GetFieldValue<DateTimeOffset>(23));
+        r.GetFieldValue<DateTimeOffset>(23),
+        r.IsDBNull(24) ? null : r.GetFieldValue<DateTimeOffset>(24));
 
     private static VulnerabilityFindingRecord ReadFinding(NpgsqlDataReader r) => new(
         r.GetGuid(0), r.GetGuid(1), r.GetGuid(2), r.IsDBNull(3) ? null : r.GetGuid(3),
@@ -580,7 +650,18 @@ public sealed partial class PostgresSbomStore
         r.GetFieldValue<DateTimeOffset>(34),
         r.GetFieldValue<DateTimeOffset>(35),
         r.GetFieldValue<DateTimeOffset>(36),
-        r.IsDBNull(37) ? null : r.GetFieldValue<DateTimeOffset>(37));
+        r.IsDBNull(37) ? null : r.GetFieldValue<DateTimeOffset>(37),
+        r.IsDBNull(38) ? null : r.GetFieldValue<DateTimeOffset>(38),
+        r.IsDBNull(39) ? null : r.GetFieldValue<DateTimeOffset>(39),
+        r.IsDBNull(40) ? null : r.GetString(40),
+        r.IsDBNull(41) ? null : r.GetFieldValue<DateTimeOffset>(41),
+        r.IsDBNull(42) ? null : r.GetString(42),
+        r.IsDBNull(43) ? null : r.GetString(43),
+        r.IsDBNull(44) ? null : r.GetString(44),
+        r.IsDBNull(45) ? null : r.GetFieldValue<DateTimeOffset>(45),
+        r.IsDBNull(46) ? null : r.GetString(46),
+        r.IsDBNull(47) ? null : r.GetString(47),
+        r.IsDBNull(48) ? null : r.GetString(48));
 
     private static SbomReportRecord ReadReport(NpgsqlDataReader r) => new(
         r.GetGuid(0), r.GetString(1), r.GetGuid(2), r.GetGuid(3), r.GetGuid(4),

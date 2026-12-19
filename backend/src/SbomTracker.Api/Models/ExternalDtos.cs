@@ -379,6 +379,7 @@ public sealed class CveNowItem
     [JsonPropertyName("fix")] public List<string>? Fix { get; set; }
     [JsonPropertyName("trending")] public bool Trending { get; set; } = true;
     [JsonPropertyName("url")] public string? Url { get; set; }
+    [JsonPropertyName("published")] public string? Published { get; set; }
 }
 
 // Ticketing payloads (ServiceNow & Jira)
@@ -562,4 +563,65 @@ public sealed class AcsSendEmailResponse
 {
     [JsonPropertyName("id")] public string? Id { get; set; }
     [JsonPropertyName("status")] public string? Status { get; set; }
+}
+
+// =============================================================================
+// GitHub REST payloads (github.com and GitHub Enterprise Server, API version 2022-11-28)
+// =============================================================================
+
+public sealed class GitHubRepoItem
+{
+    [JsonPropertyName("id")] public long Id { get; set; }
+    [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
+    [JsonPropertyName("full_name")] public string FullName { get; set; } = string.Empty;
+    [JsonPropertyName("default_branch")] public string? DefaultBranch { get; set; }
+    [JsonPropertyName("clone_url")] public string CloneUrl { get; set; } = string.Empty;
+    [JsonPropertyName("archived")] public bool Archived { get; set; }
+    [JsonPropertyName("disabled")] public bool Disabled { get; set; }
+    [JsonPropertyName("fork")] public bool Fork { get; set; }
+    [JsonPropertyName("size")] public long Size { get; set; }
+    [JsonPropertyName("topics")] public List<string>? Topics { get; set; }
+    [JsonPropertyName("owner")] public GitHubOwner? Owner { get; set; }
+}
+
+public sealed class GitHubOwner
+{
+    [JsonPropertyName("login")] public string Login { get; set; } = string.Empty;
+    [JsonPropertyName("type")] public string? Type { get; set; }
+}
+
+public sealed class GitHubInstallationReposResponse
+{
+    [JsonPropertyName("total_count")] public int TotalCount { get; set; }
+    [JsonPropertyName("repositories")] public List<GitHubRepoItem> Repositories { get; set; } = [];
+}
+
+public sealed class GitHubBranchResponse
+{
+    [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
+    [JsonPropertyName("commit")] public GitHubCommitRef? Commit { get; set; }
+}
+
+public sealed class GitHubCommitRef
+{
+    [JsonPropertyName("sha")] public string Sha { get; set; } = string.Empty;
+}
+
+public sealed class GitHubInstallationTokenResponse
+{
+    [JsonPropertyName("token")] public string Token { get; set; } = string.Empty;
+    [JsonPropertyName("expires_at")] public DateTimeOffset ExpiresAt { get; set; }
+}
+
+public sealed class GitHubJwtHeader
+{
+    [JsonPropertyName("alg")] public string Alg { get; set; } = "RS256";
+    [JsonPropertyName("typ")] public string Typ { get; set; } = "JWT";
+}
+
+public sealed class GitHubJwtPayload
+{
+    [JsonPropertyName("iat")] public long Iat { get; set; }
+    [JsonPropertyName("exp")] public long Exp { get; set; }
+    [JsonPropertyName("iss")] public string Iss { get; set; } = string.Empty;
 }

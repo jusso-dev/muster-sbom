@@ -1,3 +1,4 @@
+using SbomTracker.Api.Services.Metrics;
 using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
@@ -164,7 +165,9 @@ public static class EmailTemplateRenderer
         };
 
         var subject = Substitute(template.SubjectTemplate, vars, htmlEncode: false);
-        var innerHtml = Substitute(template.BodyHtmlTemplate, vars, htmlEncode: false);
+        // Template markup is admin-authored HTML; every variable VALUE is encoded except the
+        // pre-rendered findings table, whose cells are already encoded by BuildFindingsTableHtml.
+        var innerHtml = Substitute(template.BodyHtmlTemplate, vars, htmlEncode: true, rawHtmlKeys: RawHtmlVariables);
         var headerTitle = Substitute(template.HeaderTitle, vars, htmlEncode: true);
         var footerText = Substitute(template.FooterText, vars, htmlEncode: true);
 
@@ -340,14 +343,17 @@ public static class EmailTemplateRenderer
         return sb.ToString();
     }
 
-    private static string Substitute(string template, Dictionary<string, string> vars, bool htmlEncode)
+    private static readonly HashSet<string> RawHtmlVariables = new(StringComparer.Ordinal) { "findings_table" };
+
+    private static string Substitute(string template, Dictionary<string, string> vars, bool htmlEncode, IReadOnlySet<string>? rawHtmlKeys = null)
     {
         return Regex.Replace(template, @"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}", m =>
         {
             var key = m.Groups[1].Value;
             if (!vars.TryGetValue(key, out var val)) return m.Value;
-            return htmlEncode ? (WebUtility.HtmlEncode(val) ?? val) : val;
-        });
+            if (!htmlEncode || (rawHtmlKeys is not null && rawHtmlKeys.Contains(key))) return val;
+            return WebUtility.HtmlEncode(val) ?? val;
+        }, RegexOptions.None, TimeSpan.FromSeconds(1));
     }
 
     private static string SanitizeColor(string? color, string fallback) =>
@@ -367,7 +373,8 @@ public sealed class EmailEscalationService(
     public async Task<EmailDispatchLogRecord> SendNudgeAsync(
         SendEmailNudgeRequest req,
         string triggeredBy,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<VulnerabilityFindingRecord, RepositoryRecord, bool>? canViewFinding = null)
     {
         var acs = await store.GetAcsEmailSettingsAsync(ct);
         var templates = await store.ListEmailTemplatesAsync(ct);
@@ -378,8 +385,12 @@ public sealed class EmailEscalationService(
             ?? templates.FirstOrDefault()
             ?? DefaultFallbackTemplate();
 
-        var allFindings = await store.ListFindingsAsync(ct);
         var repos = (await store.ListRepositoriesAsync(ct)).ToDictionary(r => r.Id);
+        // Non-global callers only ever email findings (and project/repo names) they are allowed to see.
+        var allFindings = (await store.ListFindingsAsync(ct))
+            .Where(f => canViewFinding is null ||
+                        (repos.TryGetValue(f.RepositoryId, out var fr) && canViewFinding(f, fr)))
+            .ToList();
         var teams = (await store.ListTeamsAsync(ct)).ToDictionary(t => t.Id);
 
         TeamRecord? team = req.TeamId.HasValue ? teams.GetValueOrDefault(req.TeamId.Value) : null;
@@ -427,8 +438,10 @@ public sealed class EmailEscalationService(
         // Compute nag count & team MTTR
         var priorLogs = await store.ListEmailDispatchLogsAsync(entityType, entityId, 50, ct);
         var nagCount = priorLogs.Count + 1;
-        var teamAll = team is not null ? allFindings.Where(f => f.AssignedTeamId == team.Id).ToList() : allFindings.ToList();
-        var mttrHours = ComputeMttrHours(teamAll);
+        // MTTR covers only the team's findings (already filtered to what the caller may see), or with no team,
+        // only the findings in this email — never an organisation-wide aggregate (audit X-85423c8351).
+        var teamAll = team is not null ? allFindings.Where(f => f.AssignedTeamId == team.Id).ToList() : targetFindings.ToList();
+        var mttrHours = ComputeMttrHours(teamAll, MttrCalculator.NormalizeMode(await store.GetAppSettingAsync("mttr.start", ct)));
 
         var now = DateTimeOffset.UtcNow;
         var overdueCount = targetFindings.Count(f => f.SlaDueAt.HasValue && f.SlaDueAt.Value < now);
@@ -506,7 +519,7 @@ public sealed class EmailEscalationService(
             messageId, status, error, DateTimeOffset.UtcNow), ct);
 
         await store.AddAuditLogAsync(null, triggeredBy, "EmailNudgeDispatched", entityType, entityId,
-            $"{{\"template\":\"{template.Slug}\",\"status\":\"{status}\",\"recipients\":{recipients.Count}}}", ct);
+            $"{{\"template\":\"{AuditJson.S(template.Slug)}\",\"status\":\"{AuditJson.S(status)}\",\"recipients\":{recipients.Count}}}", ct);
 
         return log;
     }
@@ -559,19 +572,9 @@ public sealed class EmailEscalationService(
         return sentCount;
     }
 
-    public static double? ComputeMttrHours(IReadOnlyList<VulnerabilityFindingRecord> findings)
-    {
-        var durations = findings
-            .Where(f => f.Status is FindingStatuses.Mitigated or FindingStatuses.Resolved)
-            .Select(f =>
-            {
-                var end = f.ResolvedAt ?? f.UpdatedAt;
-                var hours = (end - f.FirstSeenAt).TotalHours;
-                return hours >= 0 ? hours : 0;
-            })
-            .ToList();
-        return durations.Count == 0 ? null : Math.Round(durations.Average(), 1);
-    }
+    /// <summary>MTTR for emails uses the same definition as the dashboard (see <see cref="MttrCalculator"/>).</summary>
+    public static double? ComputeMttrHours(IReadOnlyList<VulnerabilityFindingRecord> findings, string mode = MttrStartModes.EarliestOfDisclosedOrFound) =>
+        MttrCalculator.ComputeHours(findings, mode);
 
     private static List<string> ResolveRecipients(params string?[] sources)
     {

@@ -57,14 +57,23 @@ builder.Services.AddCors(options =>
 });
 
 // HTTP Clients
+builder.Services.AddHttpClient("github", c => c.Timeout = TimeSpan.FromSeconds(45)).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddHttpClient("azdo", c => c.Timeout = TimeSpan.FromSeconds(45));
 builder.Services.AddHttpClient("graph", c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient("keyvault", c => c.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHttpClient("threatintel", c =>
 {
     c.Timeout = TimeSpan.FromSeconds(60);
+    c.MaxResponseContentBufferSize = 200L * 1024 * 1024; // bound feed bodies (KEV/EPSS/OSV are far smaller)
     c.DefaultRequestHeaders.UserAgent.ParseAdd("SbomTracker/1.0 (+https://sbom-tracker.local)");
 });
+// Feeds that send an API key never follow redirects, so the key can't be forwarded to another host.
+builder.Services.AddHttpClient("threatintel-keyed", c =>
+{
+    c.Timeout = TimeSpan.FromSeconds(60);
+    c.MaxResponseContentBufferSize = 200L * 1024 * 1024;
+    c.DefaultRequestHeaders.UserAgent.ParseAdd("SbomTracker/1.0 (+https://sbom-tracker.local)");
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddHttpClient("ticketing", c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient("notifications", c => c.Timeout = TimeSpan.FromSeconds(15));
 
@@ -95,6 +104,7 @@ builder.Services.AddSingleton<AuthSessionService>();
 builder.Services.AddSingleton<ProjectAccessResolver>();
 
 // Azure DevOps & Scanners
+builder.Services.AddSingleton<SbomTracker.Api.Services.GitHub.GitHubSourceClient>();
 builder.Services.AddSingleton<AzureDevOpsClient>();
 builder.Services.AddSingleton<ISbomGenerator, SyftSbomGenerator>();
 builder.Services.AddSingleton<ISbomGenerator, TrivySbomGenerator>();
@@ -112,6 +122,8 @@ builder.Services.AddSingleton<IThreatIntelFeed, EpssThreatIntelFeed>();
 builder.Services.AddSingleton<IThreatIntelFeed, PwnWatchThreatIntelFeed>();
 builder.Services.AddSingleton<IThreatIntelFeed, CveNowThreatIntelFeed>();
 builder.Services.AddSingleton<IThreatIntelFeed, CustomJsonThreatIntelFeed>();
+builder.Services.AddSingleton<ConfigurableJsonThreatIntelFeed>();
+builder.Services.AddSingleton<IThreatIntelFeed>(sp => sp.GetRequiredService<ConfigurableJsonThreatIntelFeed>());
 builder.Services.AddSingleton<ThreatIntelEnrichmentService>();
 
 // Ticketing, ACS Email & Notifications
@@ -124,10 +136,12 @@ builder.Services.AddSingleton<EmailEscalationService>();
 
 // Background Workers
 builder.Services.AddSingleton<ScanJobQueue>();
+builder.Services.AddSingleton<SbomTracker.Api.Services.Metrics.ResolutionVerificationService>();
 builder.Services.AddSingleton<ScanWorkerService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ScanWorkerService>());
 builder.Services.AddSingleton<PeriodicSyncWorkerService>();
-builder.Services.AddHostedService(sp => sp.GetRequiredService<PeriodicSyncWorkerService>());
+builder.Services.AddSingleton<JobSchedulerService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<JobSchedulerService>());
 
 var app = builder.Build();
 
@@ -167,6 +181,7 @@ app.MapAuthEndpoints();
 app.MapInventoryEndpoints();
 app.MapFindingsAndReportsEndpoints();
 app.MapAdminEndpoints();
+app.MapSchedulerEndpoints();
 
 app.Run();
 

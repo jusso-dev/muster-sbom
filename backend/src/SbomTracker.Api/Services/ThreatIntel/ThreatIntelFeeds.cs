@@ -215,7 +215,8 @@ public sealed class OsvThreatIntelFeed(IHttpClientFactory httpClientFactory) : I
                             7.5, null, null, null,
                             false, null, null, false,
                             false, null, null, false, null,
-                            [comp.Purl], fixedVers, refs, "{}", now);
+                            [comp.Purl], fixedVers, refs, "{}", now,
+                            FeedDates.Parse(v.Published));
                     }
                     else if (!existing.AffectedPurls.Contains(comp.Purl, StringComparer.OrdinalIgnoreCase))
                     {
@@ -235,7 +236,7 @@ public sealed class PwnWatchThreatIntelFeed(IHttpClientFactory httpClientFactory
 
     public async Task<IReadOnlyList<ThreatIntelEntryRecord>> FetchEntriesAsync(FeedSyncContext context, CancellationToken ct = default)
     {
-        var client = httpClientFactory.CreateClient("threatintel");
+        var client = httpClientFactory.CreateClient(string.IsNullOrWhiteSpace(context.ApiKey) ? "threatintel" : "threatintel-keyed");
         using var req = new HttpRequestMessage(HttpMethod.Get, context.Feed.EndpointUrl);
         if (!string.IsNullOrWhiteSpace(context.ApiKey))
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", context.ApiKey);
@@ -276,10 +277,10 @@ public sealed class PwnWatchThreatIntelFeed(IHttpClientFactory httpClientFactory
                     null, null, null, null,
                     false, null, null, false,
                     PwnWatchActive: item.ActiveExploitation,
-                    PwnWatchUrl: item.Url ?? $"https://pwn.watch/cve/{cve}",
+                    PwnWatchUrl: FeedUrl.HttpsOrNull(item.Url) ?? $"https://pwn.watch/cve/{cve}",
                     PwnWatchSummary: item.Summary,
                     CveNowTrending: false, null,
-                    [], [], item.Url is not null ? [item.Url] : [], "{}", now);
+                    [], [], FeedUrl.HttpsOrNull(item.Url) is { } pwnRef ? [pwnRef] : [], "{}", now);
             }
         }
 
@@ -293,7 +294,7 @@ public sealed class CveNowThreatIntelFeed(IHttpClientFactory httpClientFactory) 
 
     public async Task<IReadOnlyList<ThreatIntelEntryRecord>> FetchEntriesAsync(FeedSyncContext context, CancellationToken ct = default)
     {
-        var client = httpClientFactory.CreateClient("threatintel");
+        var client = httpClientFactory.CreateClient(string.IsNullOrWhiteSpace(context.ApiKey) ? "threatintel" : "threatintel-keyed");
         using var req = new HttpRequestMessage(HttpMethod.Get, context.Feed.EndpointUrl);
         if (!string.IsNullOrWhiteSpace(context.ApiKey))
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", context.ApiKey);
@@ -327,8 +328,8 @@ public sealed class CveNowThreatIntelFeed(IHttpClientFactory httpClientFactory) 
                     IsKev: x.Item.Kev == true, null, null, false,
                     false, null, null,
                     CveNowTrending: x.Item.Trending,
-                    CveNowUrl: x.Item.Url ?? $"https://cve.now/{x.Cve}",
-                    [], x.Item.Fix ?? [], x.Item.Url is not null ? [x.Item.Url] : [], "{}", now);
+                    CveNowUrl: FeedUrl.HttpsOrNull(x.Item.Url) ?? $"https://cve.now/{x.Cve}",
+                    [], x.Item.Fix ?? [], FeedUrl.HttpsOrNull(x.Item.Url) is { } cveRef ? [cveRef] : [], "{}", now);
             })
             .ToList();
     }
@@ -343,7 +344,7 @@ public sealed class CustomJsonThreatIntelFeed(IHttpClientFactory httpClientFacto
 
     public async Task<IReadOnlyList<ThreatIntelEntryRecord>> FetchEntriesAsync(FeedSyncContext context, CancellationToken ct = default)
     {
-        var client = httpClientFactory.CreateClient("threatintel");
+        var client = httpClientFactory.CreateClient(string.IsNullOrWhiteSpace(context.ApiKey) ? "threatintel" : "threatintel-keyed");
         using var req = new HttpRequestMessage(HttpMethod.Get, context.Feed.EndpointUrl);
         if (!string.IsNullOrWhiteSpace(context.ApiKey))
             req.Headers.Add("X-API-Key", context.ApiKey);
@@ -364,8 +365,9 @@ public sealed class CustomJsonThreatIntelFeed(IHttpClientFactory httpClientFacto
                 SeverityLevels.Normalize(x.Item.Severity ?? SeverityLevels.High),
                 x.Item.Cvss, null, null, null,
                 false, null, null, false,
-                false, null, null, false, x.Item.Url,
-                [], [], x.Item.Url is not null ? [x.Item.Url] : [], "{}", now))
+                false, null, null, false, FeedUrl.HttpsOrNull(x.Item.Url),
+                [], [], FeedUrl.HttpsOrNull(x.Item.Url) is { } customRef ? [customRef] : [], "{}", now,
+                FeedDates.Parse(x.Item.Published)))
             .ToList();
     }
 }
@@ -479,7 +481,8 @@ public sealed class ThreatIntelEnrichmentService(
             null,
             slaDue,
             null, null, null,
-            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow,
+            DisclosedAt: enriched.PublishedAt);
     }
 
     /// <summary>
@@ -529,7 +532,8 @@ public sealed class ThreatIntelEnrichmentService(
                 merged.Severity, merged.Cvss, merged.IsKev, merged.KevRansomware,
                 merged.PwnWatch, merged.CveNow, Math.Max(f.EpssScore, merged.EpssScore), f.IsDirect);
 
-            var changed = merged.IsKev != f.IsKev ||
+            var changed = (merged.PublishedAt.HasValue && (f.DisclosedAt is null || merged.PublishedAt < f.DisclosedAt)) ||
+                          merged.IsKev != f.IsKev ||
                           merged.PwnWatch != f.PwnWatchActive ||
                           merged.CveNow != f.CveNowActive ||
                           Math.Abs(merged.EpssScore - f.EpssScore) > 0.0001 ||
@@ -542,7 +546,7 @@ public sealed class ThreatIntelEnrichmentService(
                     ? PriorityScoringEngine.ComputeSlaDueAt(merged.Severity, true, team)
                     : f.SlaDueAt;
 
-                await store.UpdateFindingAsync(f with
+                await store.UpdateFindingIntelAsync(f with
                 {
                     Severity = merged.Severity,
                     CvssScore = Math.Max(f.CvssScore, merged.Cvss),
@@ -557,6 +561,7 @@ public sealed class ThreatIntelEnrichmentService(
                     CveNowActive = f.CveNowActive || merged.CveNow,
                     CveNowUrl = f.CveNowUrl ?? merged.CveNowUrl,
                     PriorityScore = breakdown.TotalScore,
+                    DisclosedAt = merged.PublishedAt is { } pub && (f.DisclosedAt is null || pub < f.DisclosedAt) ? pub : f.DisclosedAt,
                     SlaDueAt = newSla,
                     UpdatedAt = DateTimeOffset.UtcNow
                 }, ct);
@@ -571,7 +576,7 @@ public sealed class ThreatIntelEnrichmentService(
         string Title, string Description, string Severity, double Cvss,
         double EpssScore, double EpssPercentile,
         bool IsKev, DateOnly? KevDateAdded, DateOnly? KevDueDate, bool KevRansomware,
-        bool PwnWatch, string? PwnWatchUrl, bool CveNow, string? CveNowUrl);
+        bool PwnWatch, string? PwnWatchUrl, bool CveNow, string? CveNowUrl, DateTimeOffset? PublishedAt = null);
 
     private static MergedIntel MergeThreatIntel(string baseSeverity, double baseCvss, IReadOnlyList<ThreatIntelEntryRecord> rows)
     {
@@ -616,6 +621,26 @@ public sealed class ThreatIntelEnrichmentService(
             }
         }
 
-        return new MergedIntel(title, desc, sev, cvss, epss, epssPct, isKev, kevAdded, kevDue, kevRansom, pwn, pwnUrl, cveNow, cveNowUrl);
+        // Disclosure = the earliest publication date any feed reports for this CVE.
+        var published = rows.Where(r => r.PublishedAt.HasValue).Select(r => r.PublishedAt!.Value).DefaultIfEmpty().Min();
+        return new MergedIntel(title, desc, sev, cvss, epss, epssPct, isKev, kevAdded, kevDue, kevRansom, pwn, pwnUrl, cveNow, cveNowUrl,
+            published == default ? null : published);
     }
+}
+
+/// <summary>Feed-supplied links are stored only when they are absolute https URLs.</summary>
+internal static class FeedUrl
+{
+    public static string? HttpsOrNull(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme == Uri.UriSchemeHttps ? u.AbsoluteUri : null;
+}
+
+internal static class FeedDates
+{
+    /// <summary>Parses an ISO-8601 date or date-time from a feed; null when absent or unparseable.</summary>
+    public static DateTimeOffset? Parse(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out var d)
+            ? d : null;
 }

@@ -18,6 +18,8 @@ public interface ISbomStore
     Task<SamlSettingsRecord> SaveSamlSettingsAsync(SamlSettingsRecord settings, CancellationToken ct = default);
     Task StoreSamlAuthnRequestAsync(string requestId, string? relayState, DateTimeOffset expiresAt, CancellationToken ct = default);
     Task<(bool Found, string? RelayState)> ConsumeSamlAuthnRequestAsync(string requestId, CancellationToken ct = default);
+    /// <summary>Records a SAML assertion ID; returns false if it was already used (replay).</summary>
+    Task<bool> TryConsumeSamlAssertionIdAsync(string assertionId, DateTimeOffset expiresAt, CancellationToken ct = default);
     Task<IReadOnlyList<EntraGroupRoleMappingRecord>> ListGroupMappingsAsync(CancellationToken ct = default);
     Task<EntraGroupRoleMappingRecord> CreateGroupMappingAsync(string entraGroupId, string displayName, string role, Guid? teamId, CancellationToken ct = default);
     Task DeleteGroupMappingAsync(Guid id, CancellationToken ct = default);
@@ -65,6 +67,25 @@ public interface ISbomStore
     Task<IReadOnlyList<ThreatIntelFeedRecord>> ListThreatIntelFeedsAsync(CancellationToken ct = default);
     Task<ThreatIntelFeedRecord?> GetThreatIntelFeedByKeyAsync(string providerKey, CancellationToken ct = default);
     Task<ThreatIntelFeedRecord> UpsertThreatIntelFeedAsync(ThreatIntelFeedRecord feed, CancellationToken ct = default);
+    Task DeleteThreatIntelFeedAsync(string providerKey, CancellationToken ct = default);
+
+    // Scheduler (Settings → Schedules)
+    Task<IReadOnlyList<ScheduledJobRecord>> ListScheduledJobsAsync(CancellationToken ct = default);
+    Task<ScheduledJobRecord?> GetScheduledJobAsync(string key, CancellationToken ct = default);
+    /// <summary>Creates the job if missing; otherwise updates name/type/target only (keeps the admin's schedule).</summary>
+    Task EnsureScheduledJobAsync(ScheduledJobRecord job, CancellationToken ct = default);
+    Task UpdateScheduledJobScheduleAsync(string key, string cron, string timeZone, bool isEnabled, DateTimeOffset? nextRunAt, string updatedBy, CancellationToken ct = default);
+    Task DeleteScheduledJobAsync(string key, CancellationToken ct = default);
+    Task RequestScheduledJobRunAsync(string key, string requestedBy, CancellationToken ct = default);
+    /// <summary>Atomically leases a job that is due (or has a run requested). Returns null if another instance holds it.</summary>
+    Task<ScheduledJobRecord?> TryClaimScheduledJobAsync(string key, string instanceId, DateTimeOffset now, TimeSpan lease, CancellationToken ct = default);
+    Task<long> StartJobRunAsync(string key, string trigger, string triggeredBy, CancellationToken ct = default);
+    Task CompleteJobRunAsync(long runId, string key, string status, string? message, int durationMs, DateTimeOffset? nextRunAt, CancellationToken ct = default);
+    Task<IReadOnlyList<JobRunRecord>> ListJobRunsAsync(string? key, int limit, CancellationToken ct = default);
+
+    // App settings
+    Task<string?> GetAppSettingAsync(string key, CancellationToken ct = default);
+    Task SetAppSettingAsync(string key, string value, string updatedBy, CancellationToken ct = default);
     Task UpdateFeedSyncStatusAsync(Guid feedId, DateTimeOffset syncedAt, int recordCount, string? error, CancellationToken ct = default);
     Task UpsertThreatIntelEntriesAsync(IReadOnlyList<ThreatIntelEntryRecord> entries, CancellationToken ct = default);
     Task<IReadOnlyList<ThreatIntelEntryRecord>> GetThreatIntelByCvesAsync(IReadOnlyList<string> cveIds, CancellationToken ct = default);
@@ -75,6 +96,10 @@ public interface ISbomStore
     Task<VulnerabilityFindingRecord?> GetFindingByIdAsync(Guid id, CancellationToken ct = default);
     Task<VulnerabilityFindingRecord> UpsertFindingAsync(VulnerabilityFindingRecord finding, CancellationToken ct = default);
     Task UpdateFindingAsync(VulnerabilityFindingRecord finding, CancellationToken ct = default);
+    /// <summary>Writes only threat-intel/priority columns (and SLA), never status, team, owner or risk fields.</summary>
+    Task UpdateFindingIntelAsync(VulnerabilityFindingRecord finding, CancellationToken ct = default);
+    /// <summary>Moves a repository's findings from its old default team to the new one (open and closed).</summary>
+    Task ReassignRepositoryFindingsTeamAsync(Guid repoId, Guid? fromTeamId, Guid? toTeamId, CancellationToken ct = default);
 
     // SBOM Reports, Comments & Audit Logs
     Task<IReadOnlyList<SbomReportRecord>> ListReportsAsync(CancellationToken ct = default);

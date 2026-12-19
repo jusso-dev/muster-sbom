@@ -9,6 +9,21 @@ jobs:
   backend:
     name: .NET 11 Tests & Native AOT Publish
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: muster
+          POSTGRES_PASSWORD: muster-ci
+          POSTGRES_DB: muster
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U muster -d muster"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      # Enables the Postgres-backed security tests (migrations, SAML replay cache, grant rename).
+      MUSTER_TEST_PG: Host=localhost;Port=5432;Username=muster;Password=muster-ci;Database=muster
     steps:
       - uses: actions/checkout@v4
 
@@ -60,3 +75,17 @@ jobs:
 
       - name: Type-Check & Build Production Bundle
         run: npm run build
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E (desktop + mobile)
+        run: npm run test:e2e
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: frontend/playwright-report
+          retention-days: 7

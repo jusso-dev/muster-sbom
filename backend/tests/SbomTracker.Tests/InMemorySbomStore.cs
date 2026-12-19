@@ -74,6 +74,9 @@ public sealed class InMemorySbomStore : ISbomStore
     public Task<SamlSettingsRecord> GetSamlSettingsAsync(CancellationToken ct = default) => Task.FromResult(_saml);
     public Task<SamlSettingsRecord> SaveSamlSettingsAsync(SamlSettingsRecord settings, CancellationToken ct = default) { _saml = settings; return Task.FromResult(settings); }
     public Task StoreSamlAuthnRequestAsync(string requestId, string? relayState, DateTimeOffset expiresAt, CancellationToken ct = default) { _authnReqs[requestId] = (relayState, expiresAt); return Task.CompletedTask; }
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _consumedAssertions = new();
+    public Task<bool> TryConsumeSamlAssertionIdAsync(string assertionId, DateTimeOffset expiresAt, CancellationToken ct = default) =>
+        Task.FromResult(_consumedAssertions.TryAdd(assertionId, expiresAt));
     public Task<(bool Found, string? RelayState)> ConsumeSamlAuthnRequestAsync(string requestId, CancellationToken ct = default)
     {
         if (_authnReqs.TryRemove(requestId, out var item) && item.Exp > DateTimeOffset.UtcNow)
@@ -176,7 +179,40 @@ public sealed class InMemorySbomStore : ISbomStore
         _findings[toStore.Id] = toStore;
         return Task.FromResult(toStore);
     }
-    public Task UpdateFindingAsync(VulnerabilityFindingRecord finding, CancellationToken ct = default) { _findings[finding.Id] = finding; return Task.CompletedTask; }
+    public Task UpdateFindingAsync(VulnerabilityFindingRecord finding, CancellationToken ct = default)
+    {
+        // Mirrors SQL: acknowledged_at/by are set once (COALESCE); disclosed_at keeps the earliest. A test can clear
+        // acknowledgement by passing a record whose AcknowledgedAt is null AND whose status is New.
+        if (_findings.TryGetValue(finding.Id, out var cur) && !(finding.AcknowledgedAt is null && finding.Status == FindingStatuses.New))
+            finding = finding with
+            {
+                AcknowledgedAt = cur.AcknowledgedAt ?? finding.AcknowledgedAt,
+                AcknowledgedBy = cur.AcknowledgedBy ?? finding.AcknowledgedBy,
+                DisclosedAt = cur.DisclosedAt is { } d && (finding.DisclosedAt is null || d < finding.DisclosedAt) ? d : finding.DisclosedAt
+            };
+        _findings[finding.Id] = finding;
+        return Task.CompletedTask;
+    }
+    public Task UpdateFindingIntelAsync(VulnerabilityFindingRecord f, CancellationToken ct = default)
+    {
+        if (_findings.TryGetValue(f.Id, out var cur))
+            _findings[f.Id] = cur with
+            {
+                Severity = f.Severity, CvssScore = f.CvssScore, EpssScore = f.EpssScore, EpssPercentile = f.EpssPercentile,
+                IsKev = f.IsKev, KevDateAdded = f.KevDateAdded, KevDueDate = f.KevDueDate, KevRansomwareUse = f.KevRansomwareUse,
+                PwnWatchActive = f.PwnWatchActive, PwnWatchUrl = f.PwnWatchUrl, CveNowActive = f.CveNowActive, CveNowUrl = f.CveNowUrl,
+                PriorityScore = f.PriorityScore,
+                SlaDueAt = f.SlaDueAt is null ? cur.SlaDueAt : (cur.SlaDueAt is null || f.SlaDueAt < cur.SlaDueAt ? f.SlaDueAt : cur.SlaDueAt),
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+        return Task.CompletedTask;
+    }
+    public Task ReassignRepositoryFindingsTeamAsync(Guid repoId, Guid? fromTeamId, Guid? toTeamId, CancellationToken ct = default)
+    {
+        foreach (var f in _findings.Values.Where(x => x.RepositoryId == repoId && x.AssignedTeamId == fromTeamId).ToList())
+            _findings[f.Id] = f with { AssignedTeamId = toTeamId };
+        return Task.CompletedTask;
+    }
 
     public Task<IReadOnlyList<SbomReportRecord>> ListReportsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<SbomReportRecord>>(_reports.Values.ToList());
     public Task<SbomReportRecord?> GetReportByIdAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_reports.GetValueOrDefault(id));
@@ -249,4 +285,76 @@ public sealed class InMemorySbomStore : ISbomStore
     }
     public Task<IReadOnlyList<EmailDispatchLogRecord>> ListEmailDispatchLogsAsync(string? entityType = null, string? entityId = null, int limit = 100, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<EmailDispatchLogRecord>>(_emailLogs.Where(l => entityType is null || (l.EntityType == entityType && l.EntityId == entityId)).OrderByDescending(l => l.SentAt).Take(limit).ToList());
+
+    // ---- Scheduler (mirrors PostgresSbomStore.Scheduler.cs semantics) ----
+    private readonly ConcurrentDictionary<string, ScheduledJobRecord> _schedJobs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (string By, DateTimeOffset Until)> _leases = new(StringComparer.Ordinal);
+    private readonly List<JobRunRecord> _runs = [];
+    private readonly ConcurrentDictionary<string, string> _settings = new(StringComparer.Ordinal) { ["mttr.start"] = "EarliestOfDisclosedOrFound" };
+    private long _runSeq;
+
+    public Task DeleteThreatIntelFeedAsync(string providerKey, CancellationToken ct = default)
+    {
+        _feeds.TryRemove(providerKey, out _);
+        _schedJobs.TryRemove($"feed:{providerKey}", out _);
+        return Task.CompletedTask;
+    }
+    public Task<IReadOnlyList<ScheduledJobRecord>> ListScheduledJobsAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ScheduledJobRecord>>(_schedJobs.Values.OrderBy(j => j.JobType).ThenBy(j => j.DisplayName).ToList());
+    public Task<ScheduledJobRecord?> GetScheduledJobAsync(string key, CancellationToken ct = default) => Task.FromResult(_schedJobs.GetValueOrDefault(key));
+    public Task EnsureScheduledJobAsync(ScheduledJobRecord job, CancellationToken ct = default)
+    {
+        _schedJobs.AddOrUpdate(job.Key, job, (_, cur) => cur with { DisplayName = job.DisplayName, JobType = job.JobType, Target = job.Target });
+        return Task.CompletedTask;
+    }
+    public Task UpdateScheduledJobScheduleAsync(string key, string cron, string timeZone, bool isEnabled, DateTimeOffset? nextRunAt, string updatedBy, CancellationToken ct = default)
+    {
+        if (_schedJobs.TryGetValue(key, out var j))
+            _schedJobs[key] = j with { CronExpression = cron, TimeZone = timeZone, IsEnabled = isEnabled, NextRunAt = nextRunAt, UpdatedBy = updatedBy, UpdatedAt = DateTimeOffset.UtcNow };
+        return Task.CompletedTask;
+    }
+    public Task DeleteScheduledJobAsync(string key, CancellationToken ct = default) { _schedJobs.TryRemove(key, out _); return Task.CompletedTask; }
+    public Task RequestScheduledJobRunAsync(string key, string requestedBy, CancellationToken ct = default)
+    {
+        if (_schedJobs.TryGetValue(key, out var j)) _schedJobs[key] = j with { RunRequested = true, UpdatedBy = requestedBy };
+        return Task.CompletedTask;
+    }
+    public Task<ScheduledJobRecord?> TryClaimScheduledJobAsync(string key, string instanceId, DateTimeOffset now, TimeSpan lease, CancellationToken ct = default)
+    {
+        lock (_leases)
+        {
+            if (!_schedJobs.TryGetValue(key, out var j)) return Task.FromResult<ScheduledJobRecord?>(null);
+            var due = j.RunRequested || (j.IsEnabled && j.NextRunAt.HasValue && j.NextRunAt.Value <= now);
+            var free = !_leases.TryGetValue(key, out var l) || l.Until < now;
+            if (!due || !free) return Task.FromResult<ScheduledJobRecord?>(null);
+            _leases[key] = (instanceId, now + lease);
+            return Task.FromResult<ScheduledJobRecord?>(j);
+        }
+    }
+    public Task<long> StartJobRunAsync(string key, string trigger, string triggeredBy, CancellationToken ct = default)
+    {
+        if (_schedJobs.TryGetValue(key, out var j)) _schedJobs[key] = j with { RunRequested = false };
+        var id = Interlocked.Increment(ref _runSeq);
+        lock (_runs) _runs.Add(new JobRunRecord(id, key, trigger, triggeredBy, DateTimeOffset.UtcNow, null, "Running", null));
+        return Task.FromResult(id);
+    }
+    public Task CompleteJobRunAsync(long runId, string key, string status, string? message, int durationMs, DateTimeOffset? nextRunAt, CancellationToken ct = default)
+    {
+        lock (_runs)
+        {
+            var i = _runs.FindIndex(r => r.Id == runId);
+            if (i >= 0) _runs[i] = _runs[i] with { FinishedAt = DateTimeOffset.UtcNow, Status = status, Message = message };
+        }
+        if (_schedJobs.TryGetValue(key, out var j))
+            _schedJobs[key] = j with { LastRunAt = DateTimeOffset.UtcNow, LastStatus = status, LastMessage = message, LastDurationMs = durationMs, NextRunAt = nextRunAt };
+        _leases.TryRemove(key, out _);
+        return Task.CompletedTask;
+    }
+    public Task<IReadOnlyList<JobRunRecord>> ListJobRunsAsync(string? key, int limit, CancellationToken ct = default)
+    {
+        lock (_runs)
+            return Task.FromResult<IReadOnlyList<JobRunRecord>>(_runs.Where(r => key is null || r.JobKey == key).OrderByDescending(r => r.Id).Take(limit).ToList());
+    }
+    public Task<string?> GetAppSettingAsync(string key, CancellationToken ct = default) => Task.FromResult(_settings.TryGetValue(key, out var v) ? v : null);
+    public Task SetAppSettingAsync(string key, string value, string updatedBy, CancellationToken ct = default) { _settings[key] = value; return Task.CompletedTask; }
 }

@@ -13,7 +13,7 @@ public sealed partial class PostgresSbomStore
         cmd.CommandText = """
             SELECT id, name, organization_url, auth_type, secret_encrypted, tenant_id, client_id,
                    include_projects_filter, exclude_projects_filter, include_repos_filter, exclude_repos_filter,
-                   tag_filter, poll_interval_minutes, is_enabled, last_polled_at, last_error, created_at, updated_at
+                   tag_filter, poll_interval_minutes, is_enabled, last_polled_at, last_error, created_at, updated_at, provider
             FROM azure_devops_orgs ORDER BY name
             """;
         await using var r = await cmd.ExecuteReaderAsync(ct);
@@ -28,7 +28,7 @@ public sealed partial class PostgresSbomStore
         cmd.CommandText = """
             SELECT id, name, organization_url, auth_type, secret_encrypted, tenant_id, client_id,
                    include_projects_filter, exclude_projects_filter, include_repos_filter, exclude_repos_filter,
-                   tag_filter, poll_interval_minutes, is_enabled, last_polled_at, last_error, created_at, updated_at
+                   tag_filter, poll_interval_minutes, is_enabled, last_polled_at, last_error, created_at, updated_at, provider
             FROM azure_devops_orgs WHERE id = @id
             """;
         cmd.Parameters.AddWithValue("id", id);
@@ -44,9 +44,9 @@ public sealed partial class PostgresSbomStore
         cmd.CommandText = """
             INSERT INTO azure_devops_orgs (id, name, organization_url, auth_type, secret_encrypted, tenant_id, client_id,
                 include_projects_filter, exclude_projects_filter, include_repos_filter, exclude_repos_filter,
-                tag_filter, poll_interval_minutes, is_enabled, updated_at)
+                tag_filter, poll_interval_minutes, is_enabled, updated_at, provider)
             VALUES (@id, @name, @url, @authType, @secret, @tenantId, @clientId,
-                @incProj, @excProj, @incRepo, @excRepo, @tag, @poll, @enabled, NOW())
+                @incProj, @excProj, @incRepo, @excRepo, @tag, @poll, @enabled, NOW(), @provider)
             ON CONFLICT (id) DO UPDATE SET
                 name = EXCLUDED.name,
                 organization_url = EXCLUDED.organization_url,
@@ -61,10 +61,11 @@ public sealed partial class PostgresSbomStore
                 tag_filter = EXCLUDED.tag_filter,
                 poll_interval_minutes = EXCLUDED.poll_interval_minutes,
                 is_enabled = EXCLUDED.is_enabled,
+                provider = EXCLUDED.provider,
                 updated_at = NOW()
             RETURNING id, name, organization_url, auth_type, secret_encrypted, tenant_id, client_id,
                       include_projects_filter, exclude_projects_filter, include_repos_filter, exclude_repos_filter,
-                      tag_filter, poll_interval_minutes, is_enabled, last_polled_at, last_error, created_at, updated_at
+                      tag_filter, poll_interval_minutes, is_enabled, last_polled_at, last_error, created_at, updated_at, provider
             """;
         cmd.Parameters.AddWithValue("id", id);
         cmd.Parameters.AddWithValue("name", org.Name);
@@ -80,6 +81,7 @@ public sealed partial class PostgresSbomStore
         cmd.Parameters.AddWithValue("tag", org.TagFilter);
         cmd.Parameters.AddWithValue("poll", org.PollIntervalMinutes);
         cmd.Parameters.AddWithValue("enabled", org.IsEnabled);
+        cmd.Parameters.AddWithValue("provider", org.Provider);
         await using var r = await cmd.ExecuteReaderAsync(ct);
         await r.ReadAsync(ct);
         return ReadOrg(r);
@@ -141,6 +143,53 @@ public sealed partial class PostgresSbomStore
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = conn.CreateCommand();
         var id = repo.Id == Guid.Empty ? Guid.NewGuid() : repo.Id;
+        // Audit X-fe58674d42: project grants are keyed on (org_id, project_name). When AzDO renames a project,
+        // move its grants to the new name in the same transaction so an isolated project stays isolated. Any grants
+        // already sitting on the new name (stale, from an old project) are dropped first so they can't
+        // inherit this project's data.
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        string? previousProject = null;
+        await using (var find = conn.CreateCommand())
+        {
+            find.Transaction = tx;
+            find.CommandText = "SELECT project_name FROM repositories WHERE org_id = @orgId AND external_repo_id = @extId FOR UPDATE";
+            find.Parameters.AddWithValue("orgId", repo.OrgId);
+            find.Parameters.AddWithValue("extId", repo.ExternalRepoId);
+            previousProject = await find.ExecuteScalarAsync(ct) as string;
+        }
+        if (previousProject is not null && !string.Equals(previousProject, repo.ProjectName, StringComparison.OrdinalIgnoreCase))
+        {
+            // Grant keys are case-insensitive (ProjectKey lowercases), so match with lower(). Grants move only when
+            // this is a project RENAME (no other repo is left under the old name). A single repo transferred to
+            // another project leaves the old project's grants with its remaining repos, and the repo picks up the
+            // destination project's grants. If the destination has no grants yet, the old project's isolation is
+            // copied to it so the moved repo never falls back to open default-team visibility.
+            await using var move = conn.CreateCommand();
+            move.Transaction = tx;
+            move.CommandText = """
+                WITH others AS (
+                    SELECT 1 FROM repositories
+                    WHERE org_id = @orgId AND lower(project_name) = lower(@oldName) AND external_repo_id <> @extId
+                    LIMIT 1
+                )
+                UPDATE project_access_grants SET project_name = @newName
+                WHERE org_id = @orgId AND lower(project_name) = lower(@oldName)
+                  AND NOT EXISTS (SELECT 1 FROM others)
+                  AND NOT EXISTS (SELECT 1 FROM project_access_grants d WHERE d.org_id = @orgId AND lower(d.project_name) = lower(@newName));
+                INSERT INTO project_access_grants (org_id, project_name, principal_type, principal_id, principal_display_name, access_level, created_by)
+                SELECT org_id, @newName, principal_type, principal_id, principal_display_name, access_level, 'system:repo-transfer'
+                FROM project_access_grants
+                WHERE org_id = @orgId AND lower(project_name) = lower(@oldName)
+                  AND NOT EXISTS (SELECT 1 FROM project_access_grants d WHERE d.org_id = @orgId AND lower(d.project_name) = lower(@newName))
+                ON CONFLICT DO NOTHING;
+                """;
+            move.Parameters.AddWithValue("extId", repo.ExternalRepoId);
+            move.Parameters.AddWithValue("orgId", repo.OrgId);
+            move.Parameters.AddWithValue("oldName", previousProject);
+            move.Parameters.AddWithValue("newName", repo.ProjectName);
+            await move.ExecuteNonQueryAsync(ct);
+        }
+        cmd.Transaction = tx;
         cmd.CommandText = """
             INSERT INTO repositories (id, org_id, external_repo_id, project_name, name, default_branch,
                 remote_url, tags_json, default_team_id, is_enabled, updated_at)
@@ -166,9 +215,14 @@ public sealed partial class PostgresSbomStore
         AddJsonb(cmd, "tags", SerializeStringList(repo.Tags));
         cmd.Parameters.AddWithValue("teamId", (object?)repo.DefaultTeamId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("enabled", repo.IsEnabled);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        await r.ReadAsync(ct);
-        return ReadRepo(r);
+        RepositoryRecord saved;
+        await using (var r = await cmd.ExecuteReaderAsync(ct))
+        {
+            await r.ReadAsync(ct);
+            saved = ReadRepo(r);
+        }
+        await tx.CommitAsync(ct);
+        return saved;
     }
 
     public async Task UpdateRepositoryScanStateAsync(Guid repoId, string? commitSha, DateTimeOffset scannedAt, string status, CancellationToken ct = default)
@@ -472,7 +526,8 @@ public sealed partial class PostgresSbomStore
         r.GetString(10), r.GetString(11), r.GetInt32(12), r.GetBoolean(13),
         r.IsDBNull(14) ? null : r.GetFieldValue<DateTimeOffset>(14),
         r.IsDBNull(15) ? null : r.GetString(15),
-        r.GetFieldValue<DateTimeOffset>(16), r.GetFieldValue<DateTimeOffset>(17));
+        r.GetFieldValue<DateTimeOffset>(16), r.GetFieldValue<DateTimeOffset>(17),
+        r.GetString(18));
 
     private static RepositoryRecord ReadRepo(NpgsqlDataReader r) => new(
         r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetString(3), r.GetString(4),

@@ -1,3 +1,5 @@
+using SbomTracker.Api.Services.Metrics;
+using SbomTracker.Api.Security;
 using System.Threading.Channels;
 using Microsoft.Extensions.Options;
 using SbomTracker.Api.Configuration;
@@ -33,6 +35,7 @@ public sealed class ScanJobQueue
 public sealed class ScanWorkerService(
     ScanJobQueue queue,
     ISbomStore store,
+    ResolutionVerificationService verification,
     AzureDevOpsClient azDoClient,
     ScannerOrchestrator scannerOrchestrator,
     ThreatIntelEnrichmentService threatIntelService,
@@ -45,6 +48,28 @@ public sealed class ScanWorkerService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!workerOptions.Value.EnableBackgroundWorkers) return;
+
+        // The queue lives in memory: recover jobs left behind by a restart so a repository is never stuck
+        // "Queued" (which would also block manual rescans) or "Running" with no worker.
+        try
+        {
+            foreach (var orphan in await store.ListScanJobsAsync(null, 500, stoppingToken))
+            {
+                if (orphan.Status == "Queued")
+                    await queue.EnqueueAsync(new QueuedScanRequest(orphan.Id, orphan.TriggerType == "ForceRescan"), stoppingToken);
+                else if (orphan.Status == "Running")
+                    await store.UpdateScanJobAsync(orphan with
+                    {
+                        Status = "Failed",
+                        ErrorMessage = "Interrupted by a service restart.",
+                        CompletedAt = DateTimeOffset.UtcNow
+                    }, stoppingToken);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not recover scan jobs left from a previous run.");
+        }
 
         var maxConcurrency = Math.Max(1, scannerOptions.Value.MaxConcurrentScans);
         using var sem = new SemaphoreSlim(maxConcurrency, maxConcurrency);
@@ -90,7 +115,20 @@ public sealed class ScanWorkerService(
         var org = await store.GetAzureDevOpsOrgAsync(repo.OrgId, ct);
         if (org is null)
         {
-            await store.UpdateScanJobAsync(job with { Status = "Failed", ErrorMessage = "Azure DevOps org not found", CompletedAt = DateTimeOffset.UtcNow }, ct);
+            await store.UpdateScanJobAsync(job with { Status = "Failed", ErrorMessage = "Source connection not found", CompletedAt = DateTimeOffset.UtcNow }, ct);
+            return;
+        }
+
+        // Honour disable decisions at dequeue time, so manual, forced and already-queued jobs never use a
+        // disabled connection's credential (audit X-00e47b35e3 / X-b942db778f).
+        if (!org.IsEnabled || !repo.IsEnabled)
+        {
+            await store.UpdateScanJobAsync(job with
+            {
+                Status = "Skipped",
+                ErrorMessage = !org.IsEnabled ? "Source connection is disabled." : "Repository is disabled.",
+                CompletedAt = DateTimeOffset.UtcNow
+            }, ct);
             return;
         }
 
@@ -123,6 +161,10 @@ public sealed class ScanWorkerService(
                     return;
                 }
 
+                var symlinks = workspace.RemoveAllSymlinks();
+                if (symlinks > 0)
+                    await store.AppendScanJobLogAsync(job.Id, "Warning", $"Removed {symlinks} symbolic link(s) from the clone before scanning.", ct);
+
                 var scanCtx = new SbomScanContext(workspace.RootPath, repo.Name, repo.ProjectName, repo.DefaultBranch, resolvedSha);
                 var sbomResult = await scannerOrchestrator.GenerateSbomAsync(scanCtx, ct);
                 await store.AppendScanJobLogAsync(job.Id, "Info", $"Generated SBOM via {sbomResult.ScannerName}: {sbomResult.Components.Count} components discovered.", ct);
@@ -153,6 +195,8 @@ public sealed class ScanWorkerService(
                 var compByPurl = compRecords.GroupBy(c => c.Purl, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
                 var kevAlerts = 0;
+                var scanStartedAt = job.StartedAt ?? DateTimeOffset.UtcNow;
+                var detectedKeys = detectedVulns.Select(v => ResolutionVerificationService.Key(v.CveId, v.PackagePurl)).ToHashSet();
                 foreach (var v in detectedVulns)
                 {
                     compByPurl.TryGetValue(v.PackagePurl, out var comp);
@@ -171,6 +215,11 @@ public sealed class ScanWorkerService(
                         SeverityLevels.Critical,
                         ct: ct);
                 }
+
+                // Proof of remediation: verify claimed fixes that are now gone, reopen claims that are still detected.
+                var (verifiedFixes, rejectedFixes) = await verification.ApplyScanEvidenceAsync(repo.Id, resolvedSha, scanStartedAt, detectedKeys, ct);
+                if (verifiedFixes + rejectedFixes > 0)
+                    await store.AppendScanJobLogAsync(job.Id, "Info", $"Fix verification: {verifiedFixes} claimed fix(es) verified, {rejectedFixes} reopened (still detected).", ct);
 
                 await store.UpdateRepositoryScanStateAsync(repo.Id, resolvedSha, DateTimeOffset.UtcNow, "Succeeded", ct);
                 await store.UpdateScanJobAsync(job with { Status = "Succeeded", CommitSha = resolvedSha, CompletedAt = DateTimeOffset.UtcNow }, ct);
@@ -210,7 +259,8 @@ public sealed class ScanWorkerService(
 }
 
 /// <summary>
-/// Periodic scheduler for Azure DevOps org polling, threat-intel feed refreshes, ticket status sync, and SLA checks.
+/// The work behind every scheduled job: repo polling, threat-intel feed fetches, ticket sync, SLA checks and emails.
+/// When each runs is decided by <see cref="JobSchedulerService"/> (Settings → Schedules), not by this class.
 /// </summary>
 public sealed class PeriodicSyncWorkerService(
     ISbomStore store,
@@ -220,48 +270,88 @@ public sealed class PeriodicSyncWorkerService(
     TicketingService ticketingService,
     INotificationDispatcher notifications,
     EmailEscalationService emailEscalation,
-    IOptions<WorkerOptions> workerOptions,
-    ILogger<PeriodicSyncWorkerService> logger) : BackgroundService
+    ILogger<PeriodicSyncWorkerService> logger)
 {
-    private DateTimeOffset _lastTicketSync = DateTimeOffset.MinValue;
-    private DateTimeOffset _lastSlaCheck = DateTimeOffset.MinValue;
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    /// <summary>
+    /// Runs one scheduled job (called by <see cref="JobSchedulerService"/>, the Azure Functions timers and the CLI).
+    /// Returns a short human-readable result for the Schedules page.
+    /// </summary>
+    public async Task<string> ExecuteJobAsync(ScheduledJobRecord job, CancellationToken ct)
     {
-        if (!workerOptions.Value.EnableBackgroundWorkers) return;
-
-        // Small startup delay to let HTTP server bind immediately
-        await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
-
-        while (!stoppingToken.IsCancellationRequested)
+        switch (job.JobType)
         {
-            try
+            case ScheduledJobTypes.RepoPoll:
             {
-                await PollDueAzureDevOpsOrgsAsync(stoppingToken);
-                await SyncDueThreatIntelFeedsAsync(stoppingToken);
-
-                var now = DateTimeOffset.UtcNow;
-                if (now - _lastTicketSync >= TimeSpan.FromSeconds(workerOptions.Value.TicketSyncTickSeconds))
+                var queued = 0;
+                var orgs = (await store.ListAzureDevOpsOrgsAsync(ct)).Where(o => o.IsEnabled).ToList();
+                var failures = new List<string>();
+                foreach (var org in orgs)
                 {
-                    _lastTicketSync = now;
-                    await ticketingService.SyncAllLinkedTicketsAsync(stoppingToken);
+                    try { queued += await PollOrganisationAsync(org, false, "scheduler", ct); }
+                    catch (Exception ex) { failures.Add($"{org.Name}: {ex.Message}"); }
                 }
-
-                if (now - _lastSlaCheck >= TimeSpan.FromSeconds(workerOptions.Value.SlaCheckTickSeconds))
-                {
-                    _lastSlaCheck = now;
-                    await CheckApproachingOrBreachedSlasAsync(stoppingToken);
-                    await emailEscalation.RunAutomatedNaggingCycleAsync(stoppingToken);
-                }
-
-                await store.PurgeExpiredSessionsAsync(stoppingToken);
+                var msg = $"Polled {orgs.Count} source connection(s); queued {queued} scan(s).";
+                if (failures.Count > 0)
+                    throw new InvalidOperationException(msg + " Failed: " + string.Join("; ", failures));
+                return msg;
             }
-            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            case ScheduledJobTypes.FeedSync:
             {
-                logger.LogError(ex, "Periodic background sync cycle encountered an error.");
+                if (string.IsNullOrWhiteSpace(job.Target)) throw new InvalidOperationException("Feed job has no target feed.");
+                var feed = await store.GetThreatIntelFeedByKeyAsync(job.Target, ct)
+                    ?? throw new InvalidOperationException($"Feed '{job.Target}' no longer exists.");
+                if (!feed.IsEnabled) return "Feed is disabled; nothing fetched.";
+                var (records, reEvaluated) = await threatIntelService.SyncFeedAsync(job.Target, ct);
+                return $"Fetched {records} record(s); re-evaluated {reEvaluated} finding(s).";
             }
-
-            await Task.Delay(TimeSpan.FromSeconds(Math.Max(15, workerOptions.Value.RepoPollerTickSeconds)), stoppingToken);
+            case ScheduledJobTypes.TicketSync:
+                await ticketingService.SyncAllLinkedTicketsAsync(ct);
+                return "Ticket status synced.";
+            case ScheduledJobTypes.SlaCheck:
+                await CheckApproachingOrBreachedSlasAsync(ct);
+                return "SLA and risk-acceptance expiry checked.";
+            case ScheduledJobTypes.Nag:
+                return $"Sent {await emailEscalation.RunAutomatedNaggingCycleAsync(ct)} reminder email(s).";
+            case ScheduledJobTypes.WeeklyDigest:
+            {
+                var sent = 0;
+                var teams = await store.ListTeamsAsync(ct);
+                foreach (var t in teams)
+                {
+                    var log = await emailEscalation.SendNudgeAsync(
+                        new SendEmailNudgeRequest(t.Id, null, null, "weekly-team-digest", null, null), "scheduler:weekly-digest", ct);
+                    if (log.Status == "Sent") sent++;
+                }
+                return $"Sent {sent}/{teams.Count} weekly digest email(s).";
+            }
+            case ScheduledJobTypes.VerifyResolutions:
+            {
+                // Rescan every enabled repo that has a claimed fix waiting for proof, so claims are verified (or
+                // reopened) without waiting for the next commit-triggered scan.
+                var pendingRepoIds = (await store.ListFindingsAsync(ct))
+                    .Where(f => f.VerificationState == VerificationStates.Pending && f.Status == FindingStatuses.Resolved)
+                    .Select(f => f.RepositoryId).Distinct().ToList();
+                var queued = 0;
+                foreach (var repoId in pendingRepoIds)
+                {
+                    var repo = await store.GetRepositoryByIdAsync(repoId, ct);
+                    if (repo is null || !repo.IsEnabled) continue;
+                    var recent = await store.ListScanJobsAsync(repo.Id, 5, ct);
+                    if (recent.Any(j => j.Status is "Queued" or "Running")) continue;
+                    var scanJob = await store.CreateScanJobAsync(new ScanJobRecord(
+                        Guid.NewGuid(), repo.Id, "VerifyFix", "scheduler:verify-resolutions",
+                        "Queued", null, 0, 3, null, null, null, DateTimeOffset.UtcNow), ct);
+                    await scanQueue.EnqueueAsync(new QueuedScanRequest(scanJob.Id, true), ct);
+                    queued++;
+                }
+                return $"{pendingRepoIds.Count} repo(s) have fixes waiting for proof; queued {queued} verification scan(s).";
+            }
+            case ScheduledJobTypes.SessionPurge:
+                await store.PurgeExpiredSessionsAsync(ct);
+                return "Expired sessions purged.";
+            default:
+                throw new NotSupportedException($"Unknown job type '{job.JobType}'.");
         }
     }
 
@@ -300,51 +390,30 @@ public sealed class PeriodicSyncWorkerService(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Azure DevOps polling failed for org {Org}", org.Name);
-            await store.UpdateOrgPollStatusAsync(org.Id, DateTimeOffset.UtcNow, ex.Message, ct);
+            // Never persist URLs with embedded credentials (proxy or git) into the admin-visible lastError.
+            var safeMessage = System.Text.RegularExpressions.Regex.Replace(ex.Message, @"(https?://)[^/\s@]+@", "$1[REDACTED]@");
+            await store.UpdateOrgPollStatusAsync(org.Id, DateTimeOffset.UtcNow, safeMessage, ct);
             throw;
         }
     }
 
-    private async Task PollDueAzureDevOpsOrgsAsync(CancellationToken ct)
+    public async Task CheckApproachingOrBreachedSlasAsync(CancellationToken ct)
     {
-        var orgs = await store.ListAzureDevOpsOrgsAsync(ct);
-        var now = DateTimeOffset.UtcNow;
-        foreach (var org in orgs.Where(o => o.IsEnabled))
+        // Risk acceptances are time-boxed: reopen any whose expiry has passed (audit X-a6b975e830).
+        var nowUtc = DateTimeOffset.UtcNow;
+        foreach (var expired in (await store.ListFindingsAsync(ct)).Where(f =>
+                     f.Status == FindingStatuses.AcceptedRisk && f.RiskExpiresAt.HasValue && f.RiskExpiresAt.Value <= nowUtc))
         {
-            if (org.LastPolledAt.HasValue && now - org.LastPolledAt.Value < TimeSpan.FromMinutes(Math.Max(5, org.PollIntervalMinutes)))
-                continue;
-            try
+            await store.UpdateFindingAsync(expired with
             {
-                await PollOrganisationAsync(org, false, "scheduler", ct);
-            }
-            catch
-            {
-                // Logged and persisted on org record
-            }
+                Status = FindingStatuses.Assigned,
+                ResolvedAt = null,
+                UpdatedAt = nowUtc
+            }, ct);
+            await store.AddAuditLogAsync(null, "system:risk-expiry", "RiskAcceptanceExpired", "Finding", expired.Id.ToString(),
+                $"{{\"expiredAt\":\"{expired.RiskExpiresAt!.Value:O}\",\"approvedBy\":\"{AuditJson.S(expired.RiskApprovedBy)}\"}}", ct);
         }
-    }
 
-    private async Task SyncDueThreatIntelFeedsAsync(CancellationToken ct)
-    {
-        var feeds = await store.ListThreatIntelFeedsAsync(ct);
-        var now = DateTimeOffset.UtcNow;
-        foreach (var feed in feeds.Where(f => f.IsEnabled))
-        {
-            if (feed.LastSyncedAt.HasValue && now - feed.LastSyncedAt.Value < TimeSpan.FromMinutes(Math.Max(15, feed.SyncIntervalMinutes)))
-                continue;
-            try
-            {
-                await threatIntelService.SyncFeedAsync(feed.ProviderKey, ct);
-            }
-            catch
-            {
-                // Logged and persisted on feed record
-            }
-        }
-    }
-
-    private async Task CheckApproachingOrBreachedSlasAsync(CancellationToken ct)
-    {
         var findings = await store.ListFindingsAsync(ct);
         var now = DateTimeOffset.UtcNow;
         var breached = findings.Where(f => !FindingStatuses.IsClosed(f.Status) && f.SlaDueAt.HasValue && f.SlaDueAt.Value <= now).ToList();

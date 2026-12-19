@@ -1,0 +1,117 @@
+# Muster — GitHub Actions template (headless .NET 11 Native AOT CLI + ACS email)
+#
+# Copy to .github/workflows/muster-scan.yml in any GitHub repository you want scanned.
+#
+# Job "scan" (push / pull_request / manual): runs `muster scan` on the checked-out repository, writes
+# CycloneDX 1.6 + SPDX 2.3 SBOMs and CSV/HTML reports, enriches with OSV / CISA KEV / EPSS, optionally emails
+# the team through Azure Communication Services, and fails the build on any CISA KEV finding.
+#
+# Job "digest" (weekly schedule): runs `muster send-reminders --weekly-digest` against the Muster database.
+#
+# Repository or organisation secrets:
+#   ACS_CONNECTION_STRING, ACS_SENDER_ADDRESS, MUSTER_EMAIL_TO   (optional: email)
+#   DATABASE_URL, SBOM_MASTER_KEY                                (digest job only)
+# Repository variable:
+#   MUSTER_PORTAL_URL                                            (optional link in emails)
+#
+# GitHub-hosted runners only (no CodeBuild). Untrusted values (branch names, PR titles) are never
+# interpolated into `run:`; the CLI reads GITHUB_REPOSITORY / GITHUB_REF_NAME / GITHUB_SHA itself.
+
+name: Muster SBOM scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 8 * * 1" # weekly digest, Monday 08:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: muster-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Muster
+        uses: actions/checkout@v4
+        with:
+          repository: jusso-dev/muster-sbom
+          path: muster
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Publish standalone Native AOT CLI
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+          dotnet publish muster/backend/src/Muster.Cli/Muster.Cli.csproj -c Release -o muster-cli /p:TreatWarningsAsErrors=true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muster-cli
+          path: muster-cli/muster
+          retention-days: 1
+
+  scan:
+    if: github.event_name != 'schedule'
+    needs: build-cli
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: muster-cli
+          path: ${{ runner.temp }}/muster-cli
+      - name: Muster scan (SBOM, KEV gate, ACS email)
+        env:
+          ACS_CONNECTION_STRING: ${{ secrets.ACS_CONNECTION_STRING }}
+          ACS_SENDER_ADDRESS: ${{ secrets.ACS_SENDER_ADDRESS }}
+          MUSTER_EMAIL_TO: ${{ secrets.MUSTER_EMAIL_TO }}
+          MUSTER_PORTAL_URL: ${{ vars.MUSTER_PORTAL_URL }}
+          OUT: ${{ runner.temp }}/muster-reports
+        run: |
+          mkdir -p "$OUT"
+          CLI="$RUNNER_TEMP/muster-cli/muster"
+          chmod +x "$CLI"
+          EMAIL_ARGS=()
+          if [ -n "$ACS_CONNECTION_STRING" ]; then
+            EMAIL_ARGS=(--always-email --wait-email --fail-on-email-error)
+          fi
+          "$CLI" scan \
+            --path "$GITHUB_WORKSPACE" \
+            --out-cdx "$OUT/sbom.cdx.json" \
+            --out-spdx "$OUT/sbom.spdx.json" \
+            --out-csv "$OUT/findings.csv" \
+            --out-html "$OUT/sbom-summary.html" \
+            ${MUSTER_PORTAL_URL:+--portal-url "$MUSTER_PORTAL_URL"} \
+            "${EMAIL_ARGS[@]}" \
+            --fail-on-kev
+      - name: Upload SBOM reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: muster-sbom-reports
+          path: ${{ runner.temp }}/muster-reports
+
+  digest:
+    if: github.event_name == 'schedule'
+    needs: build-cli
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: muster-cli
+          path: ${{ runner.temp }}/muster-cli
+      - name: Weekly MTTR digest and SLA reminders
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SBOM_MASTER_KEY: ${{ secrets.SBOM_MASTER_KEY }}
+        run: |
+          chmod +x "$RUNNER_TEMP/muster-cli/muster"
+          "$RUNNER_TEMP/muster-cli/muster" send-reminders --weekly-digest

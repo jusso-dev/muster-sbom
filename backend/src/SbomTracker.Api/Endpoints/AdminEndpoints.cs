@@ -54,7 +54,7 @@ public static class AdminEndpoints
                 req.DefaultSlaKevDays, req.DefaultSlaCriticalDays, req.DefaultSlaHighDays,
                 req.DefaultSlaMediumDays, req.DefaultSlaLowDays, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow,
                 req.NotificationEmails ?? ""), ct);
-            await store.AddAuditLogAsync(user.UserId, user.Email, "TeamCreated", "Team", created.Id.ToString(), $"{{\"name\":\"{created.Name}\"}}", ct);
+            await store.AddAuditLogAsync(user.UserId, user.Email, "TeamCreated", "Team", created.Id.ToString(), $"{{\"name\":\"{AuditJson.S(created.Name)}\"}}", ct);
             return Results.Ok(created);
         }).RequireRoles(AppRoles.SecurityAdmin);
 
@@ -128,7 +128,7 @@ public static class AdminEndpoints
             if (string.IsNullOrWhiteSpace(req.EntraGroupId)) return Results.BadRequest(new ApiErrorResponse("EntraGroupId is required."));
 
             var created = await store.CreateGroupMappingAsync(req.EntraGroupId.Trim(), req.GroupDisplayName ?? "", req.Role, req.TeamId, ct);
-            await store.AddAuditLogAsync(user.UserId, user.Email, "GroupMappingCreated", "GroupMapping", created.Id.ToString(), $"{{\"role\":\"{req.Role}\"}}", ct);
+            await store.AddAuditLogAsync(user.UserId, user.Email, "GroupMappingCreated", "GroupMapping", created.Id.ToString(), $"{{\"role\":\"{AuditJson.S(req.Role)}\"}}", ct);
             return Results.Ok(created);
         }).RequireRoles(AppRoles.SecurityAdmin);
 
@@ -146,13 +146,17 @@ public static class AdminEndpoints
         admin.MapPost("/azdo-orgs", async (UpsertAzureDevOpsOrgRequest req, HttpContext ctx, ISbomStore store, ISecretProtector protector, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var invalid = ValidateSourceConnection(req, isCreate: true);
+            if (invalid is not null) return Results.BadRequest(new ApiErrorResponse(invalid));
             var encSecret = !string.IsNullOrWhiteSpace(req.Secret) ? await protector.ProtectAsync(req.Secret, ct) : "";
             var saved = await store.UpsertAzureDevOpsOrgAsync(new AzureDevOpsOrgRecord(
                 Guid.NewGuid(), req.Name.Trim(), req.OrganizationUrl.Trim(), req.AuthType, encSecret,
                 req.TenantId ?? "", req.ClientId ?? "", req.IncludeProjectsFilter ?? "", req.ExcludeProjectsFilter ?? "",
                 req.IncludeReposFilter ?? "", req.ExcludeReposFilter ?? "", req.TagFilter ?? "",
-                Math.Max(5, req.PollIntervalMinutes), req.IsEnabled, null, null, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow), ct);
-            await store.AddAuditLogAsync(user.UserId, user.Email, "AzDoOrgCreated", "AzureDevOpsOrg", saved.Id.ToString(), $"{{\"name\":\"{saved.Name}\"}}", ct);
+                Math.Max(5, req.PollIntervalMinutes), req.IsEnabled, null, null, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow,
+                NormalizeProvider(req.Provider)), ct);
+            await store.AddAuditLogAsync(user.UserId, user.Email, "SourceConnectionCreated", "SourceConnection", saved.Id.ToString(),
+                $"{{\"name\":\"{AuditJson.S(saved.Name)}\",\"provider\":\"{AuditJson.S(saved.Provider)}\"}}", ct);
             return Results.Ok(ToOrgDto(saved));
         }).RequireRoles(AppRoles.SecurityAdmin);
 
@@ -160,6 +164,19 @@ public static class AdminEndpoints
         {
             var existing = await store.GetAzureDevOpsOrgAsync(id, ct);
             if (existing is null) return Results.NotFound(new ApiErrorResponse("Org not found."));
+            var invalid = ValidateSourceConnection(req with { Provider = req.Provider ?? existing.Provider }, isCreate: false);
+            if (invalid is not null) return Results.BadRequest(new ApiErrorResponse(invalid));
+            // A stored secret is bound to where it is sent: changing the host, provider, auth type or app identity
+            // requires the secret to be entered again, so it can never be re-pointed at another server.
+            static string Authority(string url) => Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var u) ? u.Authority.ToLowerInvariant() : "";
+            var bindingChanged =
+                Authority(req.OrganizationUrl) != Authority(existing.OrganizationUrl) ||
+                !string.Equals(NormalizeProvider(req.Provider ?? existing.Provider), existing.Provider, StringComparison.Ordinal) ||
+                !string.Equals(req.AuthType, existing.AuthType, StringComparison.Ordinal) ||
+                !string.Equals((req.ClientId ?? "").Trim(), existing.ClientId, StringComparison.Ordinal) ||
+                !string.Equals((req.TenantId ?? "").Trim(), existing.TenantId, StringComparison.Ordinal);
+            if (bindingChanged && string.IsNullOrWhiteSpace(req.Secret) && !string.IsNullOrWhiteSpace(existing.SecretEncrypted))
+                return Results.BadRequest(new ApiErrorResponse("Re-enter the secret when changing the URL host, provider, auth type, client ID or tenant/installation ID."));
             var encSecret = !string.IsNullOrWhiteSpace(req.Secret) ? await protector.ProtectAsync(req.Secret, ct) : existing.SecretEncrypted;
             var saved = await store.UpsertAzureDevOpsOrgAsync(existing with
             {
@@ -175,7 +192,8 @@ public static class AdminEndpoints
                 ExcludeReposFilter = req.ExcludeReposFilter ?? "",
                 TagFilter = req.TagFilter ?? "",
                 PollIntervalMinutes = Math.Max(5, req.PollIntervalMinutes),
-                IsEnabled = req.IsEnabled
+                IsEnabled = req.IsEnabled,
+                Provider = NormalizeProvider(req.Provider ?? existing.Provider)
             }, ct);
             return Results.Ok(ToOrgDto(saved));
         }).RequireRoles(AppRoles.SecurityAdmin);
@@ -191,8 +209,17 @@ public static class AdminEndpoints
             var user = ctx.GetCurrentUser()!;
             var org = await store.GetAzureDevOpsOrgAsync(id, ct);
             if (org is null) return Results.NotFound(new ApiErrorResponse("Org not found."));
-            var queued = await poller.PollOrganisationAsync(org, force == true, user.Email, ct);
-            return Results.Ok(new OperationStatusResponse("Polled", $"Discovered repositories and queued {queued} scan(s).", id));
+            if (!org.IsEnabled) return ApiResults.Error(409, "This source connection is disabled. Enable it before polling.");
+            try
+            {
+                var queued = await poller.PollOrganisationAsync(org, force == true, user.Email, ct);
+                return Results.Ok(new OperationStatusResponse("Polled", $"Discovered repositories and queued {queued} scan(s).", id));
+            }
+            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or NotSupportedException or TaskCanceledException)
+            {
+                // The sanitised reason is stored on the connection (lastError); the client gets a generic 502.
+                return ApiResults.Error(502, "Polling the source failed. See the connection's last error in Settings.");
+            }
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
 
         // Threat Intel Feeds
@@ -331,12 +358,27 @@ public static class AdminEndpoints
             if (string.IsNullOrWhiteSpace(req.ProjectName) || string.IsNullOrWhiteSpace(req.PrincipalId))
                 return Results.BadRequest(new ApiErrorResponse("ProjectName and PrincipalId are required."));
 
+            // User grants are stored against the immutable user id, never an email (audit X-1b2a5802a3).
+            var principalId = req.PrincipalId.Trim();
+            var displayName = string.IsNullOrWhiteSpace(req.PrincipalDisplayName) ? principalId : req.PrincipalDisplayName.Trim();
+            if (req.PrincipalType == "User")
+            {
+                var users = await store.ListUsersAsync(ct);
+                var match = users.FirstOrDefault(u => u.Id.ToString().Equals(principalId, StringComparison.OrdinalIgnoreCase) ||
+                                                      u.EntraOid.Equals(principalId, StringComparison.OrdinalIgnoreCase))
+                            ?? users.SingleOrDefault(u => u.Email.Equals(principalId, StringComparison.OrdinalIgnoreCase));
+                if (match is null)
+                    return Results.BadRequest(new ApiErrorResponse("User not found. The user must sign in once before they can be granted a project."));
+                principalId = match.Id.ToString();
+                if (string.IsNullOrWhiteSpace(req.PrincipalDisplayName)) displayName = $"{match.DisplayName} <{match.Email}>";
+            }
+
             var created = await store.CreateProjectAccessGrantAsync(new ProjectAccessGrantRecord(
-                Guid.NewGuid(), req.OrgId, req.ProjectName.Trim(), req.PrincipalType, req.PrincipalId.Trim(),
-                string.IsNullOrWhiteSpace(req.PrincipalDisplayName) ? req.PrincipalId.Trim() : req.PrincipalDisplayName.Trim(),
+                Guid.NewGuid(), req.OrgId, req.ProjectName.Trim(), req.PrincipalType, principalId,
+                displayName,
                 req.AccessLevel, user.Email, DateTimeOffset.UtcNow), ct);
             await store.AddAuditLogAsync(user.UserId, user.Email, "ProjectAccessGranted", "Project", req.ProjectName,
-                $"{{\"principalType\":\"{req.PrincipalType}\",\"principalId\":\"{req.PrincipalId}\",\"level\":\"{req.AccessLevel}\"}}", ct);
+                $"{{\"principalType\":\"{AuditJson.S(req.PrincipalType)}\",\"principalId\":\"{AuditJson.S(req.PrincipalId)}\",\"level\":\"{AuditJson.S(req.AccessLevel)}\"}}", ct);
             return Results.Ok(created);
         }).RequireRoles(AppRoles.SecurityAdmin);
 
@@ -477,7 +519,39 @@ public static class AdminEndpoints
         o.Id, o.Name, o.OrganizationUrl, o.AuthType, !string.IsNullOrWhiteSpace(o.SecretEncrypted),
         o.TenantId, o.ClientId, o.IncludeProjectsFilter, o.ExcludeProjectsFilter,
         o.IncludeReposFilter, o.ExcludeReposFilter, o.TagFilter, o.PollIntervalMinutes,
-        o.IsEnabled, o.LastPolledAt, o.LastError, o.CreatedAt);
+        o.IsEnabled, o.LastPolledAt, o.LastError, o.CreatedAt, o.Provider);
+
+    private static string NormalizeProvider(string? provider) =>
+        string.Equals(provider, SourceProviders.GitHub, StringComparison.OrdinalIgnoreCase) ? SourceProviders.GitHub : SourceProviders.AzureDevOps;
+
+    /// <summary>Returns an error message, or null when the source connection request is valid.</summary>
+    private static string? ValidateSourceConnection(UpsertAzureDevOpsOrgRequest req, bool isCreate)
+    {
+        if (req.Provider is not null &&
+            !string.Equals(req.Provider, SourceProviders.GitHub, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(req.Provider, SourceProviders.AzureDevOps, StringComparison.OrdinalIgnoreCase))
+            return "Provider must be AzureDevOps or GitHub.";
+        if (string.IsNullOrWhiteSpace(req.Name)) return "Name is required.";
+        if (!Uri.TryCreate(req.OrganizationUrl?.Trim(), UriKind.Absolute, out var u) || u.Scheme != Uri.UriSchemeHttps)
+            return "Organisation URL must be an absolute https:// URL.";
+
+        if (NormalizeProvider(req.Provider) == SourceProviders.GitHub)
+        {
+            if (req.AuthType is not ("Pat" or "GitHubApp")) return "GitHub connections use AuthType Pat or GitHubApp.";
+            try { SbomTracker.Api.Services.GitHub.GitHubSourceClient.ParseOrganizationUrl(req.OrganizationUrl!); }
+            catch (InvalidOperationException ex) { return ex.Message; }
+            if (req.AuthType == "GitHubApp" && (string.IsNullOrWhiteSpace(req.ClientId) || !long.TryParse(req.TenantId, out _)))
+                return "GitHub App connections need the App client ID and a numeric installation ID.";
+        }
+        else if (req.AuthType is not ("Pat" or "ServicePrincipal" or "WorkloadIdentity"))
+        {
+            return "Azure DevOps connections use AuthType Pat, ServicePrincipal or WorkloadIdentity.";
+        }
+
+        if (isCreate && (req.AuthType is "Pat" or "GitHubApp") && string.IsNullOrWhiteSpace(req.Secret))
+            return req.AuthType == "GitHubApp" ? "A GitHub App private key (PEM) is required." : "A personal access token is required.";
+        return null;
+    }
 
     private static ThreatIntelFeedDto ToFeedDto(ThreatIntelFeedRecord f) => new(
         f.Id, f.ProviderKey, f.DisplayName, f.FeedType, f.EndpointUrl, !string.IsNullOrWhiteSpace(f.ApiKeyEncrypted),

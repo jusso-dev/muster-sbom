@@ -63,10 +63,14 @@ public static class CliRunner
     {
         var opts = ParseFlags(args);
         var path = Path.GetFullPath(opts.GetValueOrDefault("path") ?? Directory.GetCurrentDirectory());
-        var repoName = opts.GetValueOrDefault("repo") ?? Environment.GetEnvironmentVariable("BUILD_REPOSITORY_NAME") ?? Path.GetFileName(path);
-        var projectName = opts.GetValueOrDefault("project") ?? Environment.GetEnvironmentVariable("SYSTEM_TEAMPROJECT") ?? "Pipeline";
-        var branch = opts.GetValueOrDefault("branch") ?? Environment.GetEnvironmentVariable("BUILD_SOURCEBRANCHNAME") ?? "main";
-        var commitSha = opts.GetValueOrDefault("commit") ?? Environment.GetEnvironmentVariable("BUILD_SOURCEVERSION") ?? "local";
+        // Azure Pipelines (BUILD_*/SYSTEM_*) and GitHub Actions (GITHUB_*) are both detected automatically.
+        var ghRepo = Environment.GetEnvironmentVariable("GITHUB_REPOSITORY"); // owner/name
+        var ghOwner = ghRepo?.Split('/')[0];
+        var ghName = ghRepo?.Split('/').ElementAtOrDefault(1);
+        var repoName = opts.GetValueOrDefault("repo") ?? Environment.GetEnvironmentVariable("BUILD_REPOSITORY_NAME") ?? ghName ?? Path.GetFileName(path);
+        var projectName = opts.GetValueOrDefault("project") ?? Environment.GetEnvironmentVariable("SYSTEM_TEAMPROJECT") ?? ghOwner ?? "Pipeline";
+        var branch = opts.GetValueOrDefault("branch") ?? Environment.GetEnvironmentVariable("BUILD_SOURCEBRANCHNAME") ?? Environment.GetEnvironmentVariable("GITHUB_REF_NAME") ?? "main";
+        var commitSha = opts.GetValueOrDefault("commit") ?? Environment.GetEnvironmentVariable("BUILD_SOURCEVERSION") ?? Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "local";
         var teamName = opts.GetValueOrDefault("team") ?? projectName;
 
         var outCdx = opts.GetValueOrDefault("out-cdx") ?? "sbom.cdx.json";
@@ -453,7 +457,17 @@ public static class CliRunner
         builder.Services.Configure<WorkerOptions>(o => o.EnableBackgroundWorkers = false);
 
         builder.Services.AddHttpClient("azdo", c => c.Timeout = TimeSpan.FromSeconds(45));
-        builder.Services.AddHttpClient("threatintel", c => c.Timeout = TimeSpan.FromSeconds(60));
+        builder.Services.AddHttpClient("github", c => c.Timeout = TimeSpan.FromSeconds(45)).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+        builder.Services.AddHttpClient("threatintel", c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(60);
+            c.MaxResponseContentBufferSize = 200L * 1024 * 1024;
+        });
+        builder.Services.AddHttpClient("threatintel-keyed", c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(60);
+            c.MaxResponseContentBufferSize = 200L * 1024 * 1024;
+        }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         builder.Services.AddHttpClient("ticketing", c => c.Timeout = TimeSpan.FromSeconds(30));
         builder.Services.AddHttpClient("notifications", c => c.Timeout = TimeSpan.FromSeconds(20));
 
@@ -465,6 +479,7 @@ public static class CliRunner
         builder.Services.AddSingleton<ISbomStore, PostgresSbomStore>();
         builder.Services.AddSingleton<IKekProvider, MasterKeyKekProvider>();
         builder.Services.AddSingleton<ISecretProtector, EnvelopeSecretProtector>();
+        builder.Services.AddSingleton<SbomTracker.Api.Services.GitHub.GitHubSourceClient>();
         builder.Services.AddSingleton<AzureDevOpsClient>();
         builder.Services.AddSingleton<ISbomGenerator, SyftSbomGenerator>();
         builder.Services.AddSingleton<ISbomGenerator, TrivySbomGenerator>();
@@ -479,6 +494,8 @@ public static class CliRunner
         builder.Services.AddSingleton<IThreatIntelFeed, EpssThreatIntelFeed>();
         builder.Services.AddSingleton<IThreatIntelFeed, PwnWatchThreatIntelFeed>();
         builder.Services.AddSingleton<IThreatIntelFeed, CveNowThreatIntelFeed>();
+        builder.Services.AddSingleton<IThreatIntelFeed, CustomJsonThreatIntelFeed>();
+        builder.Services.AddSingleton<IThreatIntelFeed, ConfigurableJsonThreatIntelFeed>();
         builder.Services.AddSingleton<ThreatIntelEnrichmentService>();
         builder.Services.AddSingleton<ITicketingIntegration, ServiceNowTicketingIntegration>();
         builder.Services.AddSingleton<ITicketingIntegration, JiraTicketingIntegration>();
@@ -487,6 +504,7 @@ public static class CliRunner
         builder.Services.AddSingleton<AzureCommunicationEmailClient>();
         builder.Services.AddSingleton<EmailEscalationService>();
         builder.Services.AddSingleton<ScanJobQueue>();
+        builder.Services.AddSingleton<SbomTracker.Api.Services.Metrics.ResolutionVerificationService>();
         builder.Services.AddSingleton<ScanWorkerService>();
         builder.Services.AddSingleton<PeriodicSyncWorkerService>();
         return builder.Build();

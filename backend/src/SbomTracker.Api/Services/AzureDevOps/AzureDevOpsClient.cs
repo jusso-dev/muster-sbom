@@ -1,3 +1,4 @@
+using SbomTracker.Api.Services.Scanners;
 using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
@@ -24,8 +25,15 @@ public sealed class AzureDevOpsClient(
     IHttpClientFactory httpClientFactory,
     ISecretProtector secretProtector,
     IOptions<ScannerOptions> scannerOptions,
-    ILogger<AzureDevOpsClient> logger)
+    ILogger<AzureDevOpsClient> logger,
+    GitHub.GitHubSourceClient? gitHub = null)
 {
+    private GitHub.GitHubSourceClient GitHubClient =>
+        gitHub ?? throw new InvalidOperationException("GitHub source provider is not registered.");
+
+    private static bool IsGitHub(AzureDevOpsOrgRecord org) =>
+        string.Equals(org.Provider, SourceProviders.GitHub, StringComparison.OrdinalIgnoreCase);
+
     private const string AzureDevOpsResourceScope = "499b84ac-1321-427f-aa17-267ca6975798/.default";
 
     public async Task<AuthenticationHeaderValue> BuildAuthHeaderAsync(AzureDevOpsOrgRecord org, CancellationToken ct = default)
@@ -62,6 +70,7 @@ public sealed class AzureDevOpsClient(
 
     public async Task<IReadOnlyList<DiscoveredAzDoRepo>> DiscoverRepositoriesAsync(AzureDevOpsOrgRecord org, CancellationToken ct = default)
     {
+        if (IsGitHub(org)) return await GitHubClient.DiscoverRepositoriesAsync(org, ct);
         var baseUrl = org.OrganizationUrl.TrimEnd('/');
         var auth = await BuildAuthHeaderAsync(org, ct);
         var client = httpClientFactory.CreateClient("azdo");
@@ -136,7 +145,11 @@ public sealed class AzureDevOpsClient(
         string targetDirectory,
         CancellationToken ct = default)
     {
-        var auth = await BuildAuthHeaderAsync(org, ct);
+        var auth = IsGitHub(org)
+            ? await GitHubClient.BuildGitAuthHeaderAsync(org, ct)
+            : await BuildAuthHeaderAsync(org, ct);
+        if (IsGitHub(org) && !GitHub.GitHubSourceClient.IsHttpsOnHost(repo.RemoteUrl, org.OrganizationUrl))
+            throw new InvalidOperationException("GitHub clone URL must be https on the connection's host.");
         var gitBin = scannerOptions.Value.GitBinaryPath;
         var timeout = TimeSpan.FromSeconds(Math.Max(30, scannerOptions.Value.SubprocessTimeoutSeconds));
 
@@ -151,9 +164,16 @@ public sealed class AzureDevOpsClient(
             CreateNoWindow = true
         };
 
-        // Pass auth header via -c http.extraheader without persisting to .git/config
-        psi.ArgumentList.Add("-c");
-        psi.ArgumentList.Add($"http.extraheader=AUTHORIZATION: {auth.Scheme} {auth.Parameter}");
+        // Pass the auth header through GIT_CONFIG_* env on this child only: never in argv (visible in
+        // the process list) and never persisted to .git/config.
+        psi.Environment["GIT_CONFIG_COUNT"] = "2";
+        psi.Environment["GIT_CONFIG_KEY_0"] = "http.extraheader";
+        psi.Environment["GIT_CONFIG_VALUE_0"] = $"AUTHORIZATION: {auth.Scheme} {auth.Parameter}";
+        // Repository content is untrusted: no hooks, no submodule recursion, https only.
+        psi.Environment["GIT_CONFIG_KEY_1"] = "core.hooksPath";
+        psi.Environment["GIT_CONFIG_VALUE_1"] = "/dev/null";
+        psi.Environment["GIT_ALLOW_PROTOCOL"] = "https";
+        psi.Environment["GIT_CONFIG_NOSYSTEM"] = "1";
         psi.ArgumentList.Add("clone");
         psi.ArgumentList.Add("--depth");
         psi.ArgumentList.Add("1");
@@ -161,17 +181,41 @@ public sealed class AzureDevOpsClient(
         psi.ArgumentList.Add("--branch");
         psi.ArgumentList.Add(repo.DefaultBranch);
         psi.ArgumentList.Add("--no-tags");
+        psi.ArgumentList.Add("--");
         psi.ArgumentList.Add(repo.RemoteUrl);
         psi.ArgumentList.Add(targetDirectory);
         psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
+
+        if (!Uri.TryCreate(repo.RemoteUrl, UriKind.Absolute, out var remote) || remote.Scheme != Uri.UriSchemeHttps)
+            throw new InvalidOperationException("Repository remote URL must be an absolute https:// URL.");
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start git process.");
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeout);
 
+        // Watchdog: cancel (and so kill) git as soon as the checkout grows past the repository cap,
+        // instead of only checking after the clone has written everything.
+        var maxBytes = scannerOptions.Value.MaxRepositoryBytes;
+        var oversize = false;
+        _ = Task.Run(async () =>
+        {
+            while (!proc.HasExited && !cts.IsCancellationRequested)
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(2), cts.Token); } catch (OperationCanceledException) { return; }
+                if (DirectorySizeBytes(targetDirectory) > maxBytes) { oversize = true; cts.Cancel(); return; }
+            }
+        }, CancellationToken.None);
+
         var stderrTask = proc.StandardError.ReadToEndAsync(cts.Token);
         var stdoutTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
-        await proc.WaitForExitAsync(cts.Token);
+        try
+        {
+            await SubprocessRunner.WaitOrKillAsync(proc, cts.Token);
+        }
+        catch (OperationCanceledException) when (oversize)
+        {
+            throw new InvalidOperationException($"Repository exceeds the {maxBytes} byte limit; clone aborted.");
+        }
 
         var stderr = await stderrTask;
         _ = await stdoutTask;
@@ -198,7 +242,7 @@ public sealed class AzureDevOpsClient(
         if (revProc is not null)
         {
             var sha = (await revProc.StandardOutput.ReadToEndAsync(cts.Token)).Trim();
-            await revProc.WaitForExitAsync(cts.Token);
+            await SubprocessRunner.WaitOrKillAsync(revProc, cts.Token);
             if (revProc.ExitCode == 0 && !string.IsNullOrWhiteSpace(sha))
                 return sha;
         }
@@ -229,6 +273,26 @@ public sealed class AzureDevOpsClient(
     {
         var regex = "^" + Regex.Escape(pattern).Replace("\\*", ".*").Replace("\\?", ".") + "$";
         return Regex.IsMatch(input, regex, RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
+    }
+
+    private static long DirectorySizeBytes(string rootDir)
+    {
+        long total = 0;
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(rootDir, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    var info = new FileInfo(file);
+                    if (info.LinkTarget is null) total += info.Length;
+                }
+                catch (IOException) { }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return total;
     }
 
     public static void EnforceDirectorySizeLimit(string rootDir, long maxBytes)
@@ -298,6 +362,11 @@ public sealed class AzureDevOpsClient(
             : defaultBranch;
     }
 
-    private static string SanitizeGitOutput(string stderr) =>
-        Regex.Replace(stderr, @"AUTHORIZATION:\s*\S+\s+\S+", "AUTHORIZATION: [REDACTED]", RegexOptions.IgnoreCase);
+    private static string SanitizeGitOutput(string stderr)
+    {
+        var s = Regex.Replace(stderr, @"AUTHORIZATION:\s*\S+\s+\S+", "AUTHORIZATION: [REDACTED]", RegexOptions.IgnoreCase);
+        // GitHub token formats (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_) and any user:token@ in URLs.
+        s = Regex.Replace(s, @"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b", "[REDACTED]");
+        return Regex.Replace(s, @"https://[^/\s:@]+:[^@\s]+@", "https://[REDACTED]@");
+    }
 }

@@ -24,11 +24,18 @@ var host = new HostBuilder()
         services.Configure<WorkerOptions>(o => o.EnableBackgroundWorkers = false);
 
         services.AddHttpClient("azdo", c => c.Timeout = TimeSpan.FromSeconds(45));
+        services.AddHttpClient("github", c => c.Timeout = TimeSpan.FromSeconds(45)).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         services.AddHttpClient("threatintel", c =>
         {
             c.Timeout = TimeSpan.FromSeconds(60);
+            c.MaxResponseContentBufferSize = 200L * 1024 * 1024;
             c.DefaultRequestHeaders.UserAgent.ParseAdd("MusterFunctions/1.0");
         });
+        services.AddHttpClient("threatintel-keyed", c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(60);
+            c.MaxResponseContentBufferSize = 200L * 1024 * 1024;
+        }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         services.AddHttpClient("ticketing", c => c.Timeout = TimeSpan.FromSeconds(30));
         services.AddHttpClient("notifications", c => c.Timeout = TimeSpan.FromSeconds(20));
 
@@ -41,6 +48,7 @@ var host = new HostBuilder()
         services.AddSingleton<IKekProvider, MasterKeyKekProvider>();
         services.AddSingleton<ISecretProtector, EnvelopeSecretProtector>();
 
+        services.AddSingleton<SbomTracker.Api.Services.GitHub.GitHubSourceClient>();
         services.AddSingleton<AzureDevOpsClient>();
         services.AddSingleton<ISbomGenerator, SyftSbomGenerator>();
         services.AddSingleton<ISbomGenerator, TrivySbomGenerator>();
@@ -57,6 +65,7 @@ var host = new HostBuilder()
         services.AddSingleton<IThreatIntelFeed, PwnWatchThreatIntelFeed>();
         services.AddSingleton<IThreatIntelFeed, CveNowThreatIntelFeed>();
         services.AddSingleton<IThreatIntelFeed, CustomJsonThreatIntelFeed>();
+        services.AddSingleton<IThreatIntelFeed, ConfigurableJsonThreatIntelFeed>();
         services.AddSingleton<ThreatIntelEnrichmentService>();
 
         services.AddSingleton<ITicketingIntegration, ServiceNowTicketingIntegration>();
@@ -67,6 +76,7 @@ var host = new HostBuilder()
         services.AddSingleton<EmailEscalationService>();
 
         services.AddSingleton<ScanJobQueue>();
+        services.AddSingleton<SbomTracker.Api.Services.Metrics.ResolutionVerificationService>();
         services.AddSingleton<ScanWorkerService>();
         services.AddSingleton<PeriodicSyncWorkerService>();
     })

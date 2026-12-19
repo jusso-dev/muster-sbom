@@ -56,9 +56,6 @@ public sealed class ScannerOptions
 
 public sealed class WorkerOptions
 {
+    /// <summary>Turns the scan worker and the job scheduler on or off. Schedules themselves live in the database.</summary>
     public bool EnableBackgroundWorkers { get; set; } = true;
-    public int RepoPollerTickSeconds { get; set; } = 60;
-    public int ThreatIntelTickSeconds { get; set; } = 120;
-    public int TicketSyncTickSeconds { get; set; } = 300;
-    public int SlaCheckTickSeconds { get; set; } = 600;
 }

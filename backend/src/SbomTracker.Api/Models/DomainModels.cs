@@ -74,15 +74,33 @@ public sealed record AuthenticatedUser(
     IReadOnlyList<Guid> TeamIds,
     IReadOnlyList<string> EntraGroups,
     string? SamlNameId = null,
-    string? SamlSessionIndex = null)
+    string? SamlSessionIndex = null,
+    IReadOnlyDictionary<Guid, string>? TeamRoles = null)
 {
     public bool IsSecurityAdmin => Roles.Contains(AppRoles.SecurityAdmin, StringComparer.OrdinalIgnoreCase);
     public bool IsSecurityAnalyst => Roles.Contains(AppRoles.SecurityAnalyst, StringComparer.OrdinalIgnoreCase);
     public bool HasGlobalVisibility => IsSecurityAdmin || IsSecurityAnalyst;
+
+    /// <summary>
+    /// The role the user holds IN THIS TEAM. A TeamLead mapping for team A must not grant Lead on team B,
+    /// so team-scoped checks use the per-team role, never "any role" x "any team".
+    /// </summary>
+    public string? RoleInTeam(Guid teamId)
+    {
+        if (TeamRoles is not null)
+            return TeamRoles.TryGetValue(teamId, out var r) ? r : null;
+        // Legacy construction without a per-team map: only safe when the user has a single team.
+        if (!TeamIds.Contains(teamId)) return null;
+        if (TeamIds.Count > 1) return AppRoles.ReadOnly;
+        if (Roles.Contains(AppRoles.TeamLead, StringComparer.OrdinalIgnoreCase)) return AppRoles.TeamLead;
+        if (Roles.Contains(AppRoles.TeamMember, StringComparer.OrdinalIgnoreCase)) return AppRoles.TeamMember;
+        return AppRoles.ReadOnly;
+    }
+
     public bool CanManageTeam(Guid teamId) =>
-        HasGlobalVisibility || (Roles.Contains(AppRoles.TeamLead, StringComparer.OrdinalIgnoreCase) && TeamIds.Contains(teamId));
+        HasGlobalVisibility || string.Equals(RoleInTeam(teamId), AppRoles.TeamLead, StringComparison.OrdinalIgnoreCase);
     public bool CanContributeToTeam(Guid teamId) =>
-        CanManageTeam(teamId) || (Roles.Contains(AppRoles.TeamMember, StringComparer.OrdinalIgnoreCase) && TeamIds.Contains(teamId));
+        CanManageTeam(teamId) || string.Equals(RoleInTeam(teamId), AppRoles.TeamMember, StringComparison.OrdinalIgnoreCase);
     public bool CanViewTeam(Guid teamId) =>
         HasGlobalVisibility || TeamIds.Contains(teamId);
 }
@@ -165,7 +183,16 @@ public sealed record AzureDevOpsOrgRecord(
     DateTimeOffset? LastPolledAt,
     string? LastError,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    string Provider = SourceProviders.AzureDevOps);
+
+public static class SourceProviders
+{
+    public const string AzureDevOps = "AzureDevOps";
+    public const string GitHub = "GitHub";
+
+    public static bool IsValid(string? p) => p is AzureDevOps or GitHub;
+}
 
 public sealed record RepositoryRecord(
     Guid Id,
@@ -280,7 +307,8 @@ public sealed record ThreatIntelEntryRecord(
     IReadOnlyList<string> FixedVersions,
     IReadOnlyList<string> References,
     string RawJson,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    DateTimeOffset? PublishedAt = null);
 
 public sealed record VulnerabilityFindingRecord(
     Guid Id,
@@ -320,7 +348,18 @@ public sealed record VulnerabilityFindingRecord(
     DateTimeOffset FirstSeenAt,
     DateTimeOffset LastSeenAt,
     DateTimeOffset UpdatedAt,
-    DateTimeOffset? ResolvedAt = null);
+    DateTimeOffset? ResolvedAt = null,
+    DateTimeOffset? DisclosedAt = null,
+    DateTimeOffset? AcknowledgedAt = null,
+    string? AcknowledgedBy = null,
+    DateTimeOffset? ResolutionClaimedAt = null,
+    string? ResolutionClaimedBy = null,
+    string? VerificationState = null,
+    string? VerificationMethod = null,
+    DateTimeOffset? VerifiedAt = null,
+    string? VerifiedBy = null,
+    string? VerificationNote = null,
+    string? ResolutionClaimCommit = null);
 
 public sealed record SbomReportRecord(
     Guid Id,
@@ -463,3 +502,88 @@ public sealed record EmailDispatchLogRecord(
     string Status,
     string? ErrorMessage,
     DateTimeOffset SentAt);
+
+
+/// <summary>A recurring background job, configured in Settings → Schedules (table scheduled_jobs).</summary>
+public sealed record ScheduledJobRecord(
+    string Key,
+    string DisplayName,
+    string JobType,
+    string? Target,
+    string CronExpression,
+    string TimeZone,
+    bool IsEnabled,
+    DateTimeOffset? NextRunAt,
+    DateTimeOffset? LastRunAt,
+    string? LastStatus,
+    int? LastDurationMs,
+    string? LastMessage,
+    bool RunRequested,
+    string UpdatedBy,
+    DateTimeOffset UpdatedAt);
+
+public sealed record JobRunRecord(
+    long Id,
+    string JobKey,
+    string Trigger,
+    string TriggeredBy,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? FinishedAt,
+    string Status,
+    string? Message);
+
+public static class ScheduledJobTypes
+{
+    public const string RepoPoll = "RepoPoll";
+    public const string FeedSync = "FeedSync";
+    public const string TicketSync = "TicketSync";
+    public const string SlaCheck = "SlaCheck";
+    public const string Nag = "Nag";
+    public const string WeeklyDigest = "WeeklyDigest";
+    public const string SessionPurge = "SessionPurge";
+    public const string VerifyResolutions = "VerifyResolutions";
+}
+
+/// <summary>
+/// Which clock MTTR starts from. MTTR always ends when a person first acknowledges or assigns the finding in Muster.
+/// </summary>
+/// <summary>State of a claimed fix. MTTR only counts a resolution once it is Verified.</summary>
+public static class VerificationStates
+{
+    public const string Pending = "Pending";
+    public const string Verified = "Verified";
+    public const string Rejected = "Rejected";
+}
+
+public static class VerificationMethods
+{
+    /// <summary>A later scan of the repository no longer detected the vulnerable package.</summary>
+    public const string Rescan = "Rescan";
+    /// <summary>A SecurityAdmin or SecurityAnalyst confirmed the fix in Muster.</summary>
+    public const string AdminConfirmed = "AdminConfirmed";
+}
+
+/// <summary>How claimed fixes are proven before they count towards MTTR (setting mttr.verification).</summary>
+public static class VerificationPolicies
+{
+    /// <summary>Resolved is proven by a clean rescan; Mitigated, or anything a scan can't prove, needs an admin. Default.</summary>
+    public const string RescanOrAdmin = "RescanOrAdmin";
+    /// <summary>Same as RescanOrAdmin, but admins can't confirm a Resolved claim by hand; only a clean rescan can.</summary>
+    public const string RescanOnly = "RescanOnly";
+    /// <summary>An admin or analyst confirms every fix. Rescan results are shown as evidence only.</summary>
+    public const string AdminOnly = "AdminOnly";
+
+    public static bool IsValid(string? p) => p is RescanOrAdmin or RescanOnly or AdminOnly;
+}
+
+public static class MttrStartModes
+{
+    /// <summary>Earliest of public disclosure and first detection by a Muster scan (default).</summary>
+    public const string EarliestOfDisclosedOrFound = "EarliestOfDisclosedOrFound";
+    /// <summary>Public disclosure date; falls back to first detection when no feed knows the disclosure date.</summary>
+    public const string Disclosed = "Disclosed";
+    /// <summary>When a Muster scan first found the vulnerability in the repository.</summary>
+    public const string Found = "Found";
+
+    public static bool IsValid(string? m) => m is EarliestOfDisclosedOrFound or Disclosed or Found;
+}

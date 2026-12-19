@@ -1,3 +1,4 @@
+using SbomTracker.Api.Services.Metrics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -22,7 +23,7 @@ public static class FindingsAndReportsEndpoints
         api.MapGet("/findings", async (
             string? search, string? severity, string? ecosystem, string? status,
             bool? kevOnly, bool? pwnWatchOnly, bool? cveNowOnly, double? minEpss,
-            Guid? teamId, Guid? repositoryId, bool? hasTicket,
+            Guid? teamId, Guid? repositoryId, bool? hasTicket, string? verification,
             HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
@@ -38,15 +39,14 @@ public static class FindingsAndReportsEndpoints
 
             var findings = (await store.ListFindingsAsync(ct)).Where(f =>
                 visibleRepoIds.Contains(f.RepositoryId) &&
-                (user.HasGlobalVisibility ||
-                 !f.AssignedTeamId.HasValue ||
-                 user.CanViewTeam(f.AssignedTeamId.Value) ||
-                 (repoMap.TryGetValue(f.RepositoryId, out var r) && scope.HasExplicitGrantForRepository(r)))).ToList();
+                repoMap.TryGetValue(f.RepositoryId, out var r) &&
+                scope.CanViewFinding(f, r, user)).ToList();
             var now = DateTimeOffset.UtcNow;
 
             var filtered = findings.Where(f =>
             {
                 if (repositoryId.HasValue && f.RepositoryId != repositoryId.Value) return false;
+                if (!string.IsNullOrWhiteSpace(verification) && !string.Equals(f.VerificationState, verification, StringComparison.OrdinalIgnoreCase)) return false;
                 if (teamId.HasValue && f.AssignedTeamId != teamId.Value) return false;
                 if (kevOnly == true && !f.IsKev) return false;
                 if (pwnWatchOnly == true && !f.PwnWatchActive) return false;
@@ -81,9 +81,7 @@ public static class FindingsAndReportsEndpoints
             var finding = await store.GetFindingByIdAsync(id, ct);
             if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
             var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
-            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
-            if (!user.HasGlobalVisibility && finding.AssignedTeamId.HasValue && !user.CanViewTeam(finding.AssignedTeamId.Value) && !scope.HasExplicitGrantForRepository(repo))
-                return ApiResults.Error(403, "Forbidden.");
+            if (repo is null || !scope.CanViewFinding(finding, repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var repos = (await store.ListRepositoriesAsync(ct)).ToDictionary(r => r.Id);
             var teams = (await store.ListTeamsAsync(ct)).ToDictionary(t => t.Id, t => t.Name);
@@ -106,7 +104,7 @@ public static class FindingsAndReportsEndpoints
             var finding = await store.GetFindingByIdAsync(id, ct);
             if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
             var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
-            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+            if (repo is null || !scope.CanViewFinding(finding, repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var (ok, errorResult) = AuthorizeFindingMutation(user, scope, repo, finding, req);
             if (!ok) return errorResult!;
@@ -119,7 +117,9 @@ public static class FindingsAndReportsEndpoints
             string? riskApprovedBy = finding.RiskApprovedBy;
             DateTimeOffset? riskExpires = finding.RiskExpiresAt;
 
-            if (nextStatus == FindingStatuses.AcceptedRisk)
+            // Risk fields change only on an explicit AcceptedRisk request (audit X-5e1f7956d4): a PATCH with no
+            // Status must not rewrite or extend an existing acceptance.
+            if (string.Equals(req.Status, FindingStatuses.AcceptedRisk, StringComparison.OrdinalIgnoreCase))
             {
                 if (string.IsNullOrWhiteSpace(req.RiskAcceptanceReason) || !req.RiskExpiresAt.HasValue)
                     return Results.BadRequest(new ApiErrorResponse("AcceptedRisk requires both riskAcceptanceReason and riskExpiresAt."));
@@ -147,9 +147,12 @@ public static class FindingsAndReportsEndpoints
                 UpdatedAt = DateTimeOffset.UtcNow
             };
 
+            // A person acting on the finding records acknowledgement (first time only).
+            updated = MttrCalculator.Acknowledge(updated, user.Email, DateTimeOffset.UtcNow);
+            updated = ApplyResolutionClaim(finding, updated, user.Email, repo.LastScannedCommitSha);
             await store.UpdateFindingAsync(updated, ct);
             await store.AddAuditLogAsync(user.UserId, user.Email, "FindingTriaged", "Finding", finding.Id.ToString(),
-                $"{{\"from\":\"{finding.Status}\",\"to\":\"{updated.Status}\",\"teamId\":\"{updated.AssignedTeamId}\"}}", ct);
+                $"{{\"from\":\"{AuditJson.S(finding.Status)}\",\"to\":\"{AuditJson.S(updated.Status)}\",\"teamId\":\"{updated.AssignedTeamId}\"}}", ct);
 
             return Results.Ok(new OperationStatusResponse("Updated", "Finding updated.", finding.Id));
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead, AppRoles.TeamMember);
@@ -187,23 +190,60 @@ public static class FindingsAndReportsEndpoints
                     ? (finding.ResolvedAt ?? DateTimeOffset.UtcNow)
                     : (FindingStatuses.IsClosed(req.Status) ? finding.ResolvedAt : null);
 
-                await store.UpdateFindingAsync(finding with
+                var bulkUpdated = MttrCalculator.Acknowledge(finding with
                 {
                     Status = req.Status,
                     AssignedTeamId = req.AssignedTeamId ?? finding.AssignedTeamId,
                     ResolvedAt = resolvedAt,
                     UpdatedAt = DateTimeOffset.UtcNow
-                }, ct);
+                }, user.Email, DateTimeOffset.UtcNow);
+                await store.UpdateFindingAsync(ApplyResolutionClaim(finding, bulkUpdated, user.Email,
+                    reposById.TryGetValue(finding.RepositoryId, out var bulkRepo) ? bulkRepo.LastScannedCommitSha : null), ct);
                 if (!string.IsNullOrWhiteSpace(req.Note))
                 {
                     await store.AddCommentAsync(new FindingCommentRecord(Guid.NewGuid(), finding.Id, null, user.UserId, user.DisplayName, req.Note, DateTimeOffset.UtcNow), ct);
                 }
-                await store.AddAuditLogAsync(user.UserId, user.Email, "BulkTriaged", "Finding", finding.Id.ToString(), $"{{\"status\":\"{req.Status}\"}}", ct);
+                await store.AddAuditLogAsync(user.UserId, user.Email, "BulkTriaged", "Finding", finding.Id.ToString(), $"{{\"status\":\"{AuditJson.S(req.Status)}\"}}", ct);
                 updatedCount++;
             }
 
             return Results.Ok(new OperationStatusResponse("Updated", $"Updated {updatedCount} finding(s)."));
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead, AppRoles.TeamMember);
+
+        // Proof of remediation: the security team confirms or rejects a claimed fix (MTTR counts only verified fixes).
+        api.MapPost("/findings/{id:guid}/verify", async (Guid id, VerifyResolutionRequest req, HttpContext ctx, ISbomStore store,
+            ResolutionVerificationService verification, CancellationToken ct) =>
+        {
+            var user = ctx.GetCurrentUser()!;
+            var finding = await store.GetFindingByIdAsync(id, ct);
+            if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
+            if (finding.VerificationState != VerificationStates.Pending)
+                return Results.BadRequest(new ApiErrorResponse("This finding has no claimed fix waiting for verification."));
+            // Separation of duties: nobody confirms their own claim.
+            if (string.Equals(finding.ResolutionClaimedBy, user.Email, StringComparison.OrdinalIgnoreCase))
+                return ApiResults.Error(403, "You claimed this fix, so someone else must verify it.");
+            var note = (req.Note ?? "").Trim();
+            if (note.Length > 2000) return Results.BadRequest(new ApiErrorResponse("Note is too long."));
+            var now = DateTimeOffset.UtcNow;
+
+            if (req.Approve)
+            {
+                var policy = await verification.GetPolicyAsync(ct);
+                if (policy == VerificationPolicies.RescanOnly && finding.Status == FindingStatuses.Resolved)
+                    return Results.BadRequest(new ApiErrorResponse("Policy requires a clean rescan to verify code fixes. Run a scan of the repository."));
+                await store.UpdateFindingAsync(ResolutionVerification.Verify(finding, VerificationMethods.AdminConfirmed, user.Email,
+                    string.IsNullOrEmpty(note) ? "Confirmed by the security team." : note, now), ct);
+            }
+            else
+            {
+                if (string.IsNullOrEmpty(note)) return Results.BadRequest(new ApiErrorResponse("Say why the fix is rejected, so the team knows what to do."));
+                await store.UpdateFindingAsync(ResolutionVerification.Reject(finding, user.Email, note, now), ct);
+            }
+            await store.AddAuditLogAsync(user.UserId, user.Email, req.Approve ? "ResolutionVerified" : "ResolutionRejected", "Finding", id.ToString(),
+                $"{{\"method\":\"AdminConfirmed\",\"note\":\"{AuditJson.S(note)}\"}}", ct);
+            return Results.Ok(new OperationStatusResponse(req.Approve ? "Verified" : "Rejected",
+                req.Approve ? "Fix verified. It now counts towards MTTR." : "Fix rejected and the finding reopened.", id));
+        }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
 
         // Add Comment to Finding
         api.MapPost("/findings/{id:guid}/comments", async (Guid id, CreateCommentRequest req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
@@ -214,7 +254,7 @@ public static class FindingsAndReportsEndpoints
             if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
             var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
             var scope = await projectAccess.ResolveForUserAsync(user, ct);
-            if (repo is null || !scope.CanContributeToRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+            if (repo is null || !scope.CanContributeToFinding(finding, repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var created = await store.AddCommentAsync(new FindingCommentRecord(
                 Guid.NewGuid(), id, null, user.UserId, user.DisplayName, req.Body.Trim(), DateTimeOffset.UtcNow), ct);
@@ -333,18 +373,18 @@ public static class FindingsAndReportsEndpoints
             // Assign bundled findings to target team & SLA
             foreach (var f in selectedFindings)
             {
-                await store.UpdateFindingAsync(f with
+                await store.UpdateFindingAsync(MttrCalculator.Acknowledge(f with
                 {
                     AssignedTeamId = team.Id,
                     AssignedUserId = req.AssignedOwnerId ?? f.AssignedUserId,
                     Status = f.Status == FindingStatuses.New ? FindingStatuses.Assigned : f.Status,
                     SlaDueAt = f.SlaDueAt ?? slaDue,
                     UpdatedAt = DateTimeOffset.UtcNow
-                }, ct);
+                }, user.Email, DateTimeOffset.UtcNow), ct);
             }
 
             await store.AddAuditLogAsync(user.UserId, user.Email, "ReportAssigned", "Report", report.Id.ToString(),
-                $"{{\"team\":\"{team.Name}\",\"findingCount\":{selectedFindings.Count}}}", ct);
+                $"{{\"team\":\"{AuditJson.S(team.Name)}\",\"findingCount\":{selectedFindings.Count}}}", ct);
 
             // Optionally raise ServiceNow / Jira ticket in one step
             if (req.CreateTicket && req.TicketConnectorId.HasValue)
@@ -387,6 +427,11 @@ public static class FindingsAndReportsEndpoints
             var nextStatus = string.IsNullOrWhiteSpace(req.Status) ? report.Status : req.Status;
             if (!FindingStatuses.IsValid(nextStatus))
                 return Results.BadRequest(new ApiErrorResponse($"Invalid status '{nextStatus}'."));
+            if (!user.HasGlobalVisibility &&
+                !nextStatus.Equals(report.Status, StringComparison.OrdinalIgnoreCase) &&
+                (nextStatus.Equals(FindingStatuses.AcceptedRisk, StringComparison.OrdinalIgnoreCase) ||
+                 nextStatus.Equals(FindingStatuses.FalsePositive, StringComparison.OrdinalIgnoreCase)))
+                return ApiResults.Error(403, "Only Security Analysts or Security Admins may mark a report AcceptedRisk or FalsePositive.");
 
             await store.UpdateReportAsync(report with
             {
@@ -397,7 +442,7 @@ public static class FindingsAndReportsEndpoints
                 Notes = req.Notes ?? report.Notes,
                 UpdatedAt = DateTimeOffset.UtcNow
             }, ct);
-            await store.AddAuditLogAsync(user.UserId, user.Email, "ReportUpdated", "Report", id.ToString(), $"{{\"status\":\"{nextStatus}\"}}", ct);
+            await store.AddAuditLogAsync(user.UserId, user.Email, "ReportUpdated", "Report", id.ToString(), $"{{\"status\":\"{AuditJson.S(nextStatus)}\"}}", ct);
             return Results.Ok(new OperationStatusResponse("Updated", "Report updated.", id));
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead);
 
@@ -466,13 +511,16 @@ public static class FindingsAndReportsEndpoints
         api.MapPost("/tickets", async (CreateTicketRequest req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, TicketingService ticketing, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var connector = await store.GetTicketingConnectorAsync(req.ConnectorId, ct);
+            if (connector is null || !connector.IsEnabled)
+                return Results.BadRequest(new ApiErrorResponse("Ticketing connector not found or disabled."));
             var scope = await projectAccess.ResolveForUserAsync(user, ct);
             if (req.FindingId.HasValue)
             {
                 var finding = await store.GetFindingByIdAsync(req.FindingId.Value, ct);
                 if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
                 var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
-                if (repo is null || !scope.CanManageRepository(repo, user))
+                if (repo is null || !scope.CanManageFinding(finding, repo, user))
                     return ApiResults.Error(403, "Forbidden.");
                 var ticket = await ticketing.CreateTicketForFindingAsync(req.ConnectorId, finding, repo, user.Email, req.SummaryOverride, req.DescriptionOverride, ct);
                 return Results.Ok(ticket);
@@ -497,18 +545,20 @@ public static class FindingsAndReportsEndpoints
         api.MapPost("/emails/nudge", async (SendEmailNudgeRequest req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, EmailEscalationService escalation, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            Func<VulnerabilityFindingRecord, RepositoryRecord, bool>? canViewFinding = null;
             if (!user.HasGlobalVisibility)
             {
                 if (!req.TeamId.HasValue && !req.ReportId.HasValue && !req.FindingId.HasValue)
                     return ApiResults.Error(403, "Forbidden: global email notifications require SecurityAdmin or SecurityAnalyst role.");
 
                 var scope = await projectAccess.ResolveForUserAsync(user, ct);
+                canViewFinding = (f, r) => scope.CanViewFinding(f, r, user);
                 if (req.FindingId.HasValue)
                 {
                     var finding = await store.GetFindingByIdAsync(req.FindingId.Value, ct);
                     if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
                     var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
-                    if (repo is null || !scope.CanManageRepository(repo, user))
+                    if (repo is null || !scope.CanManageFinding(finding, repo, user))
                         return ApiResults.Error(403, "Forbidden: you cannot send notifications for another project's finding.");
                 }
                 if (req.ReportId.HasValue)
@@ -523,7 +573,7 @@ public static class FindingsAndReportsEndpoints
                     return ApiResults.Error(403, "Forbidden: you cannot send notifications for another team.");
             }
 
-            var log = await escalation.SendNudgeAsync(req, user.Email, ct);
+            var log = await escalation.SendNudgeAsync(req, user.Email, ct, canViewFinding);
             return Results.Ok(log);
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead);
 
@@ -531,7 +581,7 @@ public static class FindingsAndReportsEndpoints
         app.MapPost("/api/webhooks/servicenow/{connectorId:guid}", async (
             Guid connectorId, HttpContext ctx, ISbomStore store, ISecretProtector protector, TicketingService ticketing, CancellationToken ct) =>
         {
-            var (valid, rawBody) = await VerifyWebhookSecretAsync(connectorId, ctx, store, protector, ct);
+            var (valid, rawBody) = await VerifyWebhookSecretAsync(connectorId, "ServiceNow", ctx, store, protector, ct);
             if (!valid) return Results.Unauthorized();
 
             var payload = JsonSerializer.Deserialize(rawBody, AppJsonSerializerContext.Default.ServiceNowWebhookPayload);
@@ -540,14 +590,14 @@ public static class FindingsAndReportsEndpoints
 
             var ticket = await store.FindLinkedTicketByExternalIdAsync(connectorId, payload.SysId, ct);
             if (ticket is not null)
-                await ticketing.ApplyInboundTicketStatusAsync(ticket, "ServiceNow", payload.State, ct);
+                await ticketing.ApplyInboundTicketStatusAsync(ticket, ticket.Provider, payload.State, ct);
             return Results.Ok(new OperationStatusResponse("Processed", "ServiceNow status synced."));
         });
 
         app.MapPost("/api/webhooks/jira/{connectorId:guid}", async (
             Guid connectorId, HttpContext ctx, ISbomStore store, ISecretProtector protector, TicketingService ticketing, CancellationToken ct) =>
         {
-            var (valid, rawBody) = await VerifyWebhookSecretAsync(connectorId, ctx, store, protector, ct);
+            var (valid, rawBody) = await VerifyWebhookSecretAsync(connectorId, "Jira", ctx, store, protector, ct);
             if (!valid) return Results.Unauthorized();
 
             var payload = JsonSerializer.Deserialize(rawBody, AppJsonSerializerContext.Default.JiraWebhookPayload);
@@ -559,22 +609,40 @@ public static class FindingsAndReportsEndpoints
                 ?? await store.FindLinkedTicketByExternalIdAsync(connectorId, issue.Key, ct);
             var statusName = issue.Fields?.Status?.Name;
             if (ticket is not null && !string.IsNullOrWhiteSpace(statusName))
-                await ticketing.ApplyInboundTicketStatusAsync(ticket, "Jira", statusName, ct);
+                await ticketing.ApplyInboundTicketStatusAsync(ticket, ticket.Provider, statusName, ct);
             return Results.Ok(new OperationStatusResponse("Processed", "Jira status synced."));
         });
     }
 
+    /// <summary>
+    /// Moving to Resolved/Mitigated starts (or restarts) a claim that must be proven before it counts towards MTTR.
+    /// Moving back to an open status withdraws it. AcceptedRisk/FalsePositive are analyst decisions, not fixes.
+    /// </summary>
+    private static VulnerabilityFindingRecord ApplyResolutionClaim(VulnerabilityFindingRecord before, VulnerabilityFindingRecord after, string actor, string? lastScannedCommit)
+    {
+        var isFix = after.Status is FindingStatuses.Resolved or FindingStatuses.Mitigated;
+        var wasFix = before.Status is FindingStatuses.Resolved or FindingStatuses.Mitigated;
+        if (isFix && (!wasFix || before.Status != after.Status || before.VerificationState == VerificationStates.Rejected))
+            return ResolutionVerification.Claim(after, after.Status, actor, DateTimeOffset.UtcNow, lastScannedCommit);
+        if (!isFix && wasFix)
+            return ResolutionVerification.Withdraw(after);
+        return after;
+    }
+
     private static async Task<(bool Valid, string RawBody)> VerifyWebhookSecretAsync(
-        Guid connectorId, HttpContext ctx, ISbomStore store, ISecretProtector protector, CancellationToken ct)
+        Guid connectorId, string routeProvider, HttpContext ctx, ISbomStore store, ISecretProtector protector, CancellationToken ct)
     {
         var connector = await store.GetTicketingConnectorAsync(connectorId, ct);
         if (connector is null || !connector.IsEnabled) return (false, "");
+        // A connector only accepts webhooks on its own provider's route (audit X-ed183f3b67).
+        if (!string.Equals(connector.Provider, routeProvider, StringComparison.OrdinalIgnoreCase)) return (false, "");
 
         using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
         var rawBody = await sr.ReadToEndAsync(ct);
 
+        // Fail closed: a connector without a webhook secret never accepts inbound status changes.
         if (string.IsNullOrWhiteSpace(connector.WebhookSecretEncrypted))
-            return (true, rawBody);
+            return (false, "");
 
         var expected = await protector.UnprotectAsync(connector.WebhookSecretEncrypted, ct);
         if (ctx.Request.Headers.TryGetValue("X-Webhook-Secret", out var direct) &&
@@ -603,11 +671,14 @@ public static class FindingsAndReportsEndpoints
         if (user.HasGlobalVisibility) return (true, null);
 
         // Enforce strict project-level isolation AND contributor role/grant
-        if (!scope.CanContributeToRepository(repo, user))
+        if (!scope.CanContributeToFinding(finding, repo, user))
             return (false, ApiResults.Error(403, "Forbidden: finding belongs to a project or scope you cannot modify."));
 
-        // Risk acceptance requires SecurityAnalyst or SecurityAdmin
-        if (string.Equals(req.Status, FindingStatuses.AcceptedRisk, StringComparison.OrdinalIgnoreCase))
+        // Risk acceptance requires SecurityAnalyst or SecurityAdmin — including any attempt to change the risk
+        // fields of a finding that is already accepted, and moving a finding OUT of an analyst decision.
+        var effectiveStatus = string.IsNullOrWhiteSpace(req.Status) ? finding.Status : req.Status;
+        if (string.Equals(effectiveStatus, FindingStatuses.AcceptedRisk, StringComparison.OrdinalIgnoreCase) &&
+            (!string.IsNullOrWhiteSpace(req.Status) || req.RiskAcceptanceReason is not null || req.RiskExpiresAt.HasValue))
             return (false, ApiResults.Error(403, "Only Security Analysts or Security Admins may approve risk acceptances."));
 
         // Cross-team reassignment requires global security role
@@ -632,7 +703,8 @@ public static class FindingsAndReportsEndpoints
         Dictionary<Guid, RepositoryRecord> repos,
         Dictionary<Guid, string> teams,
         Dictionary<Guid, IReadOnlyList<LinkedTicketRecord>> ticketsByFinding,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        string mttrMode = MttrStartModes.EarliestOfDisclosedOrFound)
     {
         repos.TryGetValue(f.RepositoryId, out var repo);
         var isOverdue = !FindingStatuses.IsClosed(f.Status) && f.SlaDueAt.HasValue && f.SlaDueAt.Value < now;
@@ -648,7 +720,11 @@ public static class FindingsAndReportsEndpoints
             f.AssignedUserId, f.SlaDueAt, isOverdue,
             f.RiskAcceptanceReason, f.RiskApprovedBy, f.RiskExpiresAt,
             ticketsByFinding.GetValueOrDefault(f.Id) ?? [],
-            f.FirstSeenAt, f.LastSeenAt, f.UpdatedAt);
+            f.FirstSeenAt, f.LastSeenAt, f.UpdatedAt,
+            f.DisclosedAt, f.AcknowledgedAt, f.AcknowledgedBy,
+            MttrCalculator.StartOf(f, mttrMode), MttrCalculator.HoursToAcknowledge(f, mttrMode),
+            f.ResolutionClaimedAt, f.ResolutionClaimedBy, f.VerificationState, f.VerificationMethod,
+            f.VerifiedAt, f.VerifiedBy, f.VerificationNote, MttrCalculator.HoursToRemediate(f, mttrMode));
     }
 
     private static SbomReportListItemDto ToReportDto(

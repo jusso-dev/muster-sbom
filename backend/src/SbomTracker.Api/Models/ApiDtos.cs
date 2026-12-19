@@ -58,7 +58,22 @@ public sealed record DashboardSummaryResponse(
     IReadOnlyList<AgingBucketDto> OutstandingByAge,
     IReadOnlyList<TeamSlaSummaryDto> TeamSlaCompliance,
     IReadOnlyList<ScanJobSummaryDto> RecentScans,
-    IReadOnlyList<EcosystemCountDto> EcosystemBreakdown);
+    IReadOnlyList<EcosystemCountDto> EcosystemBreakdown,
+    MttrDefinitionDto? Mttr = null);
+
+/// <summary>How MTTR is calculated, shown next to every MTTR figure in the UI.</summary>
+public sealed record MttrDefinitionDto(
+    string StartMode,
+    string Description,
+    int AcknowledgedCount,
+    int AwaitingAcknowledgement,
+    double? AwaitingAverageAgeHours,
+    string VerificationPolicy = "RescanOrAdmin",
+    int VerifiedFixes = 0,
+    int AwaitingVerification = 0,
+    int AwaitingVerificationOverdue = 0,
+    int RejectedLast30Days = 0,
+    double? MeanTimeToAcknowledgeHours = null);
 
 public sealed record AgingBucketDto(string Bucket, int Count);
 
@@ -73,7 +88,8 @@ public sealed record TeamSlaSummaryDto(
     double? MttrHours,
     double AvgOpenAgeHours,
     double SlaCompliancePercent,
-    string NotificationEmails);
+    string NotificationEmails,
+    int AwaitingAcknowledgement = 0);
 
 public sealed record EcosystemCountDto(string Ecosystem, int ComponentCount);
 
@@ -181,7 +197,20 @@ public sealed record FindingListItemDto(
     IReadOnlyList<LinkedTicketRecord> Tickets,
     DateTimeOffset FirstSeenAt,
     DateTimeOffset LastSeenAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    DateTimeOffset? DisclosedAt = null,
+    DateTimeOffset? AcknowledgedAt = null,
+    string? AcknowledgedBy = null,
+    DateTimeOffset? MttrStartAt = null,
+    double? HoursToAcknowledge = null,
+    DateTimeOffset? ResolutionClaimedAt = null,
+    string? ResolutionClaimedBy = null,
+    string? VerificationState = null,
+    string? VerificationMethod = null,
+    DateTimeOffset? VerifiedAt = null,
+    string? VerifiedBy = null,
+    string? VerificationNote = null,
+    double? HoursToRemediate = null);
 
 public sealed record FindingDetailDto(
     FindingListItemDto Finding,
@@ -340,7 +369,8 @@ public sealed record AzureDevOpsOrgDto(
     bool IsEnabled,
     DateTimeOffset? LastPolledAt,
     string? LastError,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    string Provider = "AzureDevOps");
 
 public sealed record UpsertAzureDevOpsOrgRequest(
     string Name,
@@ -355,7 +385,8 @@ public sealed record UpsertAzureDevOpsOrgRequest(
     string ExcludeReposFilter,
     string TagFilter,
     int PollIntervalMinutes,
-    bool IsEnabled);
+    bool IsEnabled,
+    string? Provider = null);
 
 public sealed record ThreatIntelFeedDto(
     Guid Id,
@@ -537,3 +568,63 @@ public sealed record SendEmailNudgeRequest(
     string? TemplateSlug,
     string? OverrideRecipients,
     string? CustomNote);
+
+// =============================================================================
+// Scheduler, CVE sources and MTTR settings
+// =============================================================================
+
+public sealed record ScheduledJobDto(
+    string Key,
+    string DisplayName,
+    string JobType,
+    string? Target,
+    string CronExpression,
+    string TimeZone,
+    bool IsEnabled,
+    DateTimeOffset? NextRunAt,
+    DateTimeOffset? LastRunAt,
+    string? LastStatus,
+    int? LastDurationMs,
+    string? LastMessage,
+    bool RunRequested,
+    string UpdatedBy,
+    DateTimeOffset UpdatedAt,
+    IReadOnlyList<DateTimeOffset> UpcomingRuns);
+
+public sealed record UpdateScheduleRequest(string CronExpression, string? TimeZone, bool IsEnabled);
+
+public sealed record SchedulePreviewRequest(string CronExpression, string? TimeZone, string? JobType);
+
+public sealed record SchedulePreviewResponse(bool Valid, string? Error, IReadOnlyList<DateTimeOffset> UpcomingRuns);
+
+public sealed record UpsertCveSourceRequest(
+    string ProviderKey,
+    string DisplayName,
+    string EndpointUrl,
+    string? ApiKey,
+    bool IsEnabled,
+    string CronExpression,
+    string? TimeZone,
+    string? MappingJson);
+
+public sealed record CveSourceTestResponse(
+    bool Ok,
+    string Message,
+    int Count,
+    IReadOnlyList<CveSourceSampleDto> Sample);
+
+public sealed record CveSourceSampleDto(string CveId, string Title, string Severity, double? Cvss, DateTimeOffset? PublishedAt, bool KnownExploited);
+
+public sealed record MttrSettingsDto(
+    string StartMode,
+    string Description,
+    IReadOnlyList<MttrModeOptionDto> Options,
+    string VerificationPolicy = "RescanOrAdmin",
+    IReadOnlyList<MttrModeOptionDto>? VerificationOptions = null,
+    int ReviewWindowHours = 72);
+
+public sealed record MttrModeOptionDto(string Value, string Label, string Description);
+
+public sealed record UpdateMttrSettingsRequest(string? StartMode, string? VerificationPolicy = null, int? ReviewWindowHours = null);
+
+public sealed record VerifyResolutionRequest(bool Approve, string? Note);

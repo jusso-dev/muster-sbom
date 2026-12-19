@@ -60,6 +60,7 @@ public sealed class ApiIntegrationAndRbacTests
         builder.Services.AddSingleton<IEntraGroupOverageClient, EntraGroupOverageClient>();
         builder.Services.AddSingleton<AuthSessionService>();
         builder.Services.AddSingleton<ProjectAccessResolver>();
+        builder.Services.AddSingleton<SbomTracker.Api.Services.GitHub.GitHubSourceClient>();
         builder.Services.AddSingleton<AzureDevOpsClient>();
         builder.Services.AddSingleton<ISbomGenerator, BuiltInManifestSbomGenerator>();
         builder.Services.AddSingleton<LocalThreatIntelVulnerabilityScanner>();
@@ -73,8 +74,12 @@ public sealed class ApiIntegrationAndRbacTests
         builder.Services.AddSingleton<AzureCommunicationEmailClient>();
         builder.Services.AddSingleton<EmailEscalationService>();
         builder.Services.AddSingleton<ScanJobQueue>();
+        builder.Services.AddSingleton<SbomTracker.Api.Services.Metrics.ResolutionVerificationService>();
         builder.Services.AddSingleton<ScanWorkerService>();
         builder.Services.AddSingleton<PeriodicSyncWorkerService>();
+        builder.Services.AddSingleton<JobSchedulerService>();
+        builder.Services.AddSingleton<ConfigurableJsonThreatIntelFeed>();
+        builder.Services.AddSingleton<IThreatIntelFeed>(sp => sp.GetRequiredService<ConfigurableJsonThreatIntelFeed>());
 
         var app = builder.Build();
         app.Use(async (ctx, next) =>
@@ -92,6 +97,7 @@ public sealed class ApiIntegrationAndRbacTests
         app.MapInventoryEndpoints();
         app.MapFindingsAndReportsEndpoints();
         app.MapAdminEndpoints();
+        app.MapSchedulerEndpoints();
 
         await app.StartAsync();
         return (app, app.GetTestClient(), store);
@@ -275,12 +281,31 @@ public sealed class ApiIntegrationAndRbacTests
             Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(req)).StatusCode);
         }
 
+        // A claimed fix doesn't count towards MTTR until it is proven: none yet.
+        using (var req = new HttpRequestMessage(HttpMethod.Get, "/api/dashboard"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+            var pending = await (await client.SendAsync(req)).Content.ReadFromJsonAsync(AppJsonSerializerContext.Default.DashboardSummaryResponse);
+            Assert.True(pending!.Mttr!.AwaitingVerification >= 1);
+            Assert.Equal(0, pending.Mttr.VerifiedFixes);
+        }
+
+        // A different security user verifies it.
+        var analystToken = await SignInAsPersonaAsync(app, "security-analyst");
+        using (var req = new HttpRequestMessage(HttpMethod.Post, $"/api/findings/{targetFinding.Id}/verify"))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", analystToken);
+            req.Content = JsonContent.Create(new VerifyResolutionRequest(true, "Confirmed upgrade in prod."), AppJsonSerializerContext.Default.VerifyResolutionRequest);
+            Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(req)).StatusCode);
+        }
+
         using (var req = new HttpRequestMessage(HttpMethod.Get, "/api/dashboard"))
         {
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
             var resp = await client.SendAsync(req);
             var dash = await resp.Content.ReadFromJsonAsync(AppJsonSerializerContext.Default.DashboardSummaryResponse);
             Assert.NotNull(dash);
+            Assert.Equal(1, dash!.Mttr!.VerifiedFixes);
             Assert.NotNull(dash!.OverallMttrHours);
             Assert.True(dash.OverallMttrHours > 0);
             Assert.True(dash.RemediatedCount >= 1);

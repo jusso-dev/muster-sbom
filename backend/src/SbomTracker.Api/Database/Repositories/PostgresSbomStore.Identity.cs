@@ -233,6 +233,26 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
         return (true, r.IsDBNull(0) ? null : r.GetString(0));
     }
 
+    public async Task<bool> TryConsumeSamlAssertionIdAsync(string assertionId, DateTimeOffset expiresAt, CancellationToken ct = default)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using (var purge = conn.CreateCommand())
+        {
+            purge.CommandText = "DELETE FROM saml_consumed_assertions WHERE expires_at <= NOW()";
+            await purge.ExecuteNonQueryAsync(ct);
+        }
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO saml_consumed_assertions (assertion_id, expires_at) VALUES (@id, @exp)
+            ON CONFLICT (assertion_id) DO NOTHING
+            RETURNING assertion_id
+            """;
+        cmd.Parameters.AddWithValue("id", assertionId);
+        cmd.Parameters.AddWithValue("exp", expiresAt);
+        // A row comes back only when this call inserted the ID; a replay hits the conflict and returns nothing.
+        return await cmd.ExecuteScalarAsync(ct) is not null;
+    }
+
     public async Task<IReadOnlyList<EntraGroupRoleMappingRecord>> ListGroupMappingsAsync(CancellationToken ct = default)
     {
         var list = new List<EntraGroupRoleMappingRecord>();

@@ -1,3 +1,4 @@
+using SbomTracker.Api.Services.Metrics;
 using SbomTracker.Api.Database.Repositories;
 using SbomTracker.Api.Models;
 using SbomTracker.Api.Security;
@@ -14,7 +15,7 @@ public static class InventoryEndpoints
         var api = app.MapGroup("/api").RequireAuthenticated();
 
         // Dashboard Summary — Outstanding Remediation, MTTR (Global & Per-Team) & Project-Isolated Scope
-        api.MapGet("/dashboard", async (HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
+        api.MapGet("/dashboard", async (HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, ResolutionVerificationService verification, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
             var scope = await projectAccess.ResolveForUserAsync(user, ct);
@@ -23,7 +24,9 @@ public static class InventoryEndpoints
             var visibleRepoIds = visibleRepos.Select(r => r.Id).ToHashSet();
 
             var allFindings = await store.ListFindingsAsync(ct);
-            var visibleFindings = allFindings.Where(f => visibleRepoIds.Contains(f.RepositoryId)).ToList();
+            var visibleRepoLookup = visibleRepos.ToDictionary(r => r.Id);
+            var visibleFindings = allFindings.Where(f =>
+                visibleRepoLookup.TryGetValue(f.RepositoryId, out var fr) && scope.CanViewFinding(f, fr, user)).ToList();
 
             var allReports = await store.ListReportsAsync(ct);
             var visibleRepoMap = visibleRepos.ToDictionary(r => r.Id);
@@ -36,7 +39,8 @@ public static class InventoryEndpoints
 
             var now = DateTimeOffset.UtcNow;
             var openFindings = visibleFindings.Where(f => !FindingStatuses.IsClosed(f.Status)).ToList();
-            var remediated = visibleFindings.Where(f => f.Status is FindingStatuses.Mitigated or FindingStatuses.Resolved).ToList();
+            // "Remediated" means a verified fix; claims waiting for proof are not counted yet.
+            var remediated = visibleFindings.Where(MttrCalculator.IsVerifiedFix).ToList();
             var remediated30d = remediated.Count(f => (f.ResolvedAt ?? f.UpdatedAt) >= now.AddDays(-30));
 
             var totalComponents = 0;
@@ -71,18 +75,34 @@ public static class InventoryEndpoints
                 ? 100.0
                 : Math.Round((double)remediated.Count / visibleFindings.Count * 100.0, 1);
 
-            var overallMttr = EmailEscalationService.ComputeMttrHours(visibleFindings);
-            var criticalMttr = EmailEscalationService.ComputeMttrHours(visibleFindings.Where(f => f.Severity == SeverityLevels.Critical).ToList());
-            var highMttr = EmailEscalationService.ComputeMttrHours(visibleFindings.Where(f => f.Severity == SeverityLevels.High).ToList());
-            var kevMttr = EmailEscalationService.ComputeMttrHours(visibleFindings.Where(f => f.IsKev).ToList());
+            var mttrMode = MttrCalculator.NormalizeMode(await store.GetAppSettingAsync("mttr.start", ct));
+            var overallMttr = MttrCalculator.ComputeHours(visibleFindings, mttrMode);
+            var criticalMttr = MttrCalculator.ComputeHours(visibleFindings.Where(f => f.Severity == SeverityLevels.Critical), mttrMode);
+            var highMttr = MttrCalculator.ComputeHours(visibleFindings.Where(f => f.Severity == SeverityLevels.High), mttrMode);
+            var kevMttr = MttrCalculator.ComputeHours(visibleFindings.Where(f => f.IsKev), mttrMode);
+            var verificationPolicy = await verification.GetPolicyAsync(ct);
+            var reviewWindow = await verification.GetReviewWindowAsync(ct);
+            var awaiting = visibleFindings.Where(f => f.AcknowledgedAt is null && !FindingStatuses.IsClosed(f.Status)).ToList();
+            var pendingClaims = visibleFindings.Where(f => f.VerificationState == VerificationStates.Pending).ToList();
+            var mttrDefinition = new MttrDefinitionDto(
+                mttrMode, MttrCalculator.Describe(mttrMode, verificationPolicy),
+                visibleFindings.Count(f => f.AcknowledgedAt.HasValue),
+                awaiting.Count,
+                awaiting.Count == 0 ? null : Math.Round(awaiting.Average(f => Math.Max(0, (now - MttrCalculator.StartOf(f, mttrMode)).TotalHours)), 1),
+                verificationPolicy,
+                visibleFindings.Count(MttrCalculator.IsVerifiedFix),
+                pendingClaims.Count,
+                pendingClaims.Count(f => f.ResolutionClaimedAt is { } c && now - c > reviewWindow),
+                visibleFindings.Count(f => f.VerificationState == VerificationStates.Rejected && f.VerifiedAt is { } r && r >= now.AddDays(-30)),
+                MttrCalculator.ComputeAcknowledgeHours(visibleFindings, mttrMode));
 
             var teamSla = visibleTeams.Select(t =>
             {
                 var tf = visibleFindings.Where(f => f.AssignedTeamId == t.Id).ToList();
                 var open = tf.Where(f => !FindingStatuses.IsClosed(f.Status)).ToList();
                 var overdue = open.Count(f => f.SlaDueAt.HasValue && f.SlaDueAt.Value < now);
-                var resolved = tf.Count(f => f.Status is FindingStatuses.Mitigated or FindingStatuses.Resolved);
-                var teamMttr = EmailEscalationService.ComputeMttrHours(tf);
+                var resolved = tf.Count(MttrCalculator.IsVerifiedFix);
+                var teamMttr = MttrCalculator.ComputeHours(tf, mttrMode);
                 var teamAvgOpenAge = open.Count == 0
                     ? 0.0
                     : Math.Round(open.Average(f => Math.Max(0, (now - f.FirstSeenAt).TotalHours)), 1);
@@ -92,7 +112,8 @@ public static class InventoryEndpoints
                     t.Id, t.Name, open.Count,
                     open.Count(f => f.Severity == SeverityLevels.Critical),
                     open.Count(f => f.IsKev),
-                    overdue, resolved, teamMttr, teamAvgOpenAge, compliant, t.NotificationEmails);
+                    overdue, resolved, teamMttr, teamAvgOpenAge, compliant, t.NotificationEmails,
+                    open.Count(f => f.AcknowledgedAt is null));
             }).ToList();
 
             var repoNameById = allRepos.ToDictionary(r => r.Id, r => $"{r.ProjectName}/{r.Name}");
@@ -133,7 +154,8 @@ public static class InventoryEndpoints
                 ],
                 TeamSlaCompliance: teamSla,
                 RecentScans: jobs,
-                EcosystemBreakdown: ecoCounts.OrderByDescending(kv => kv.Value).Select(kv => new EcosystemCountDto(kv.Key, kv.Value)).ToList()));
+                EcosystemBreakdown: ecoCounts.OrderByDescending(kv => kv.Value).Select(kv => new EcosystemCountDto(kv.Key, kv.Value)).ToList(),
+                Mttr: mttrDefinition));
         });
 
         // List Repositories (strictly project-isolated)
@@ -144,9 +166,12 @@ public static class InventoryEndpoints
             var orgs = (await store.ListAzureDevOpsOrgsAsync(ct)).ToDictionary(o => o.Id, o => o.Name);
             var teams = (await store.ListTeamsAsync(ct)).ToDictionary(t => t.Id, t => t.Name);
             var allFindings = await store.ListFindingsAsync(ct);
-            var findingsByRepo = allFindings.Where(f => !FindingStatuses.IsClosed(f.Status)).GroupBy(f => f.RepositoryId).ToDictionary(g => g.Key, g => g.ToList());
-
             var repos = (await store.ListRepositoriesAsync(ct)).Where(r => scope.CanViewRepository(r, user)).ToList();
+            var repoById = repos.ToDictionary(r => r.Id);
+            var findingsByRepo = allFindings
+                .Where(f => !FindingStatuses.IsClosed(f.Status) &&
+                            repoById.TryGetValue(f.RepositoryId, out var fr) && scope.CanViewFinding(f, fr, user))
+                .GroupBy(f => f.RepositoryId).ToDictionary(g => g.Key, g => g.ToList());
             var list = new List<RepositoryListItemDto>();
 
             foreach (var r in repos)
@@ -188,7 +213,7 @@ public static class InventoryEndpoints
             var team = repo.DefaultTeamId.HasValue ? await store.GetTeamByIdAsync(repo.DefaultTeamId.Value, ct) : null;
             var snapshots = await store.ListSnapshotsForRepoAsync(repo.Id, 15, ct);
             var latest = snapshots.FirstOrDefault();
-            var repoFindings = (await store.ListFindingsAsync(ct)).Where(f => f.RepositoryId == repo.Id && !FindingStatuses.IsClosed(f.Status)).ToList();
+            var repoFindings = (await store.ListFindingsAsync(ct)).Where(f => f.RepositoryId == repo.Id && !FindingStatuses.IsClosed(f.Status) && scope.CanViewFinding(f, repo, user)).ToList();
             var jobs = (await store.ListScanJobsAsync(repo.Id, 15, ct))
                 .Select(j => ToScanJobSummary(j, $"{repo.ProjectName}/{repo.Name}")).ToList();
 
@@ -212,6 +237,10 @@ public static class InventoryEndpoints
             var repo = await store.GetRepositoryByIdAsync(id, ct);
             if (repo is null) return Results.NotFound(new ApiErrorResponse("Repository not found."));
             await store.UpdateRepositorySettingsAsync(id, req.DefaultTeamId, req.IsEnabled, ct);
+            // Findings follow the repository to its new team, so the old team stops receiving its tickets and
+            // reminder emails (audit X-6baa0567b7). Findings already reassigned elsewhere by an analyst stay put.
+            if (req.DefaultTeamId.HasValue && req.DefaultTeamId != repo.DefaultTeamId)
+                await store.ReassignRepositoryFindingsTeamAsync(id, repo.DefaultTeamId, req.DefaultTeamId, ct);
             await store.AddAuditLogAsync(user.UserId, user.Email, "RepositoryUpdated", "Repository", id.ToString(), "{}", ct);
             return Results.Ok(new OperationStatusResponse("Updated", "Repository updated.", id));
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
@@ -224,6 +253,15 @@ public static class InventoryEndpoints
             var repo = await store.GetRepositoryByIdAsync(id, ct);
             if (repo is null) return Results.NotFound(new ApiErrorResponse("Repository not found."));
             if (!scope.CanManageRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+
+            var org = await store.GetAzureDevOpsOrgAsync(repo.OrgId, ct);
+            if (!repo.IsEnabled || org is null || !org.IsEnabled)
+                return ApiResults.Error(409, "This repository or its source connection is disabled.");
+
+            // One pending scan per repository: refuse while a job is already queued or running.
+            var recent = await store.ListScanJobsAsync(repo.Id, 10, ct);
+            if (recent.Any(j => j.Status is "Queued" or "Running"))
+                return ApiResults.Error(409, "A scan for this repository is already queued or running.");
 
             var force = req?.Force ?? true;
             var job = await store.CreateScanJobAsync(new ScanJobRecord(
@@ -298,7 +336,7 @@ public static class InventoryEndpoints
             if (fmt == "html")
             {
                 var comps = await store.ListComponentsForSnapshotAsync(id, ct);
-                var findings = (await store.ListFindingsAsync(ct)).Where(f => f.RepositoryId == repo.Id).ToList();
+                var findings = (await store.ListFindingsAsync(ct)).Where(f => f.RepositoryId == repo.Id && scope.CanViewFinding(f, repo, user)).ToList();
                 var team = repo.DefaultTeamId.HasValue ? await store.GetTeamByIdAsync(repo.DefaultTeamId.Value, ct) : null;
                 var html = ReportExporter.BuildPrintableHtmlSummary($"SBOM Summary — {repo.Name}", repo, snap, team, comps, findings);
                 return Results.Content(html, "text/html; charset=utf-8");

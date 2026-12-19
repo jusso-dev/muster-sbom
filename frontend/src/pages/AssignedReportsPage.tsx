@@ -13,13 +13,14 @@ import {
 import { api } from '@/api/client';
 import type { SbomReportDetail, SbomReportListItem, TicketingConnector } from '@/api/types';
 import { useAuth } from '@/auth/AuthContext';
-import { Badge, Button, Card, Input, Select, Spinner } from '@/components/ui/primitives';
+import { Badge, Button, Card, Input, Select, Spinner, PageHeader } from '@/components/ui/primitives';
 import {
   formatDate,
   formatDateTime,
   priorityColorClass,
   severityBadgeClass,
   statusBadgeClass,
+  safeHref,
 } from '@/lib/utils';
 
 export function AssignedReportsPage() {
@@ -102,19 +103,17 @@ export function AssignedReportsPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">Assigned SBOM Reports</h1>
-          <p className="text-sm text-slate-400">
-            Team remediation inbox with SLA deadlines, bulk triage actions, linked ServiceNow/Jira tickets, and full SBOM exports.
-          </p>
-        </div>
-        {toast && (
-          <Badge className="bg-emerald-500/15 text-emerald-300 border-emerald-500/40 px-3 py-1">
-            {toast}
-          </Badge>
-        )}
-      </div>
+      <PageHeader
+        title="Team reports"
+        description="SBOM reports assigned to your teams: SLA deadlines, open findings, linked ServiceNow and Jira tickets, and bulk triage."
+        actions={
+          toast && (
+            <span role="status" className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-300">
+              {toast}
+            </span>
+          )
+        }
+      />
 
       {loading ? (
         <Spinner label="Loading assigned team reports..." />
@@ -160,7 +159,7 @@ export function AssignedReportsPage() {
                     {r.tickets.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 pt-1">
                         {r.tickets.map((t) => (
-                          <Badge key={t.id} className="text-[10px] bg-cyan-500/10 text-cyan-300 border-cyan-500/30">
+                          <Badge key={t.id} className="text-[10px] bg-transparent text-slate-300 border-slate-700">
                             <Ticket className="h-2.5 w-2.5" /> {t.externalKey} ({t.externalStatus})
                           </Badge>
                         ))}
@@ -276,7 +275,7 @@ export function AssignedReportsPage() {
                       <span>
                         <strong className="text-white">{t.externalKey}</strong> ({t.provider} · {t.externalStatus})
                       </span>
-                      <a href={t.externalUrl} target="_blank" rel="noreferrer" className="text-indigo-400 hover:underline flex items-center gap-1">
+                      <a href={safeHref(t.externalUrl)} target="_blank" rel="noreferrer" className="text-indigo-400 hover:underline flex items-center gap-1">
                         Open <ExternalLink className="h-3 w-3" />
                       </a>
                     </div>

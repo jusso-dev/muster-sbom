@@ -4,6 +4,12 @@ import type {
   AuthConfig,
   AutoTicketRule,
   AzureDevOpsOrg,
+  CveSourceTestResult,
+  JobRun,
+  MttrSettings,
+  MttrStartMode,
+  VerificationPolicy,
+  ScheduledJob,
   CurrentUser,
   DashboardSummary,
   EmailDispatchLog,
@@ -103,7 +109,13 @@ export const api = {
     teamId?: string;
     repositoryId?: string;
     hasTicket?: boolean;
+    verification?: 'Pending' | 'Verified' | 'Rejected';
   }) => request<FindingListItem[]>(`/api/findings${buildQuery(params ?? {})}`),
+  verifyResolution: (id: string, approve: boolean, note?: string) =>
+    request<{ status: string; message: string }>(`/api/findings/${id}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({ approve, note: note ?? null }),
+    }),
   getFinding: (id: string) => request<FindingDetail>(`/api/findings/${id}`),
   updateFinding: (
     id: string,
@@ -240,6 +252,32 @@ export const api = {
     request<{ status: string; message: string }>(`/api/admin/azdo-orgs/${id}/poll?force=${force}`, { method: 'POST' }),
 
   listThreatFeeds: () => request<ThreatIntelFeed[]>('/api/admin/threat-feeds'),
+
+  // Scheduler (Settings → Schedules)
+  listSchedules: () => request<ScheduledJob[]>('/api/admin/schedules'),
+  updateSchedule: (key: string, payload: { cronExpression: string; timeZone: string; isEnabled: boolean }) =>
+    request<ScheduledJob>(`/api/admin/schedules/${encodeURIComponent(key)}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  runSchedule: (key: string) =>
+    request<{ status: string; message: string }>(`/api/admin/schedules/${encodeURIComponent(key)}/run`, { method: 'POST' }),
+  listScheduleRuns: (key: string) => request<JobRun[]>(`/api/admin/schedules/${encodeURIComponent(key)}/runs`),
+  previewSchedule: (payload: { cronExpression: string; timeZone: string; jobType?: string }) =>
+    request<{ valid: boolean; error?: string | null; upcomingRuns: string[] }>('/api/admin/schedules/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // User-added CVE sources
+  saveCveSource: (payload: Record<string, unknown>) =>
+    request<{ status: string; message: string }>('/api/admin/cve-sources', { method: 'POST', body: JSON.stringify(payload) }),
+  testCveSource: (payload: Record<string, unknown>) =>
+    request<CveSourceTestResult>('/api/admin/cve-sources/test', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteCveSource: (providerKey: string) =>
+    request<{ status: string; message: string }>(`/api/admin/cve-sources/${encodeURIComponent(providerKey)}`, { method: 'DELETE' }),
+
+  // MTTR definition
+  getMttrSettings: () => request<MttrSettings>('/api/admin/mttr-settings'),
+  updateMttrSettings: (payload: { startMode?: MttrStartMode; verificationPolicy?: VerificationPolicy; reviewWindowHours?: number }) =>
+    request<MttrSettings>('/api/admin/mttr-settings', { method: 'PUT', body: JSON.stringify(payload) }),
   upsertThreatFeed: (payload: Record<string, unknown>) =>
     request<ThreatIntelFeed>('/api/admin/threat-feeds', { method: 'POST', body: JSON.stringify(payload) }),
   syncThreatFeed: (providerKey: string) =>

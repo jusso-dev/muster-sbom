@@ -63,3 +63,14 @@ export function priorityColorClass(score: number): string {
   if (score >= 35) return 'text-amber-300 bg-amber-500/15 border-amber-500/40';
   return 'text-slate-300 bg-slate-800 border-slate-700';
 }
+
+/** Only allow http(s) links from external data (feeds, ticketing systems); anything else renders inert. */
+export function safeHref(url?: string | null): string | undefined {
+  if (!url) return undefined;
+  try {
+    const u = new URL(url, window.location.origin);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : undefined;
+  } catch {
+    return undefined;
+  }
+}

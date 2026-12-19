@@ -1,11 +1,97 @@
-@import "tailwindcss";
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/space-grotesk';
+@import '@fontsource-variable/jetbrains-mono';
+@import './styles/tokens.css';
+@import 'tailwindcss';
+
+/* Remap Tailwind's palette onto the locked Muster tokens (see styles/tokens.css + design.md).
+ * slate = cool graphite neutrals, indigo = cobalt accent ramp. */
+@theme {
+  --font-sans: var(--font-body);
+  --font-mono: var(--font-code);
+  --font-display: 'Space Grotesk Variable', 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+
+  --color-white: var(--color-ink-max);
+  --color-black: var(--color-shadow);
+
+  --color-slate-50: oklch(97.5% 0.004 258);
+  --color-slate-100: var(--color-ink);
+  --color-slate-200: oklch(88% 0.009 258);
+  --color-slate-300: var(--color-ink-2);
+  --color-slate-400: var(--color-muted);
+  --color-slate-500: var(--color-neutral);
+  --color-slate-600: oklch(46% 0.016 258);
+  --color-slate-700: var(--color-rule-strong);
+  --color-slate-800: var(--color-rule);
+  --color-slate-900: var(--color-paper-2);
+  --color-slate-950: var(--color-paper);
+
+  --color-indigo-50: oklch(96% 0.02 256);
+  --color-indigo-100: oklch(92% 0.04 256);
+  --color-indigo-200: oklch(86% 0.07 256);
+  --color-indigo-300: var(--color-accent-soft);
+  --color-indigo-400: oklch(70% 0.15 256);
+  --color-indigo-500: var(--color-accent);
+  --color-indigo-600: var(--color-accent-strong);
+  --color-indigo-700: oklch(48% 0.17 256);
+  --color-indigo-800: oklch(40% 0.14 256);
+  --color-indigo-900: oklch(32% 0.1 256);
+  --color-indigo-950: oklch(24% 0.07 256);
+
+  --radius-lg: var(--radius-control);
+  --radius-xl: var(--radius-surface);
+}
 
 @layer base {
-  :root {
-    color-scheme: dark;
+  html,
+  body {
+    overflow-x: clip;
   }
 
   body {
-    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-body);
+    font-feature-settings: 'cv11', 'ss01';
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    font-style: normal;
+    letter-spacing: -0.015em;
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  table {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Instant, visible focus — never animated */
+  :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: var(--color-accent-strong);
+    color: var(--color-ink-max);
+  }
+
+  * {
+    scrollbar-color: var(--color-rule-strong) transparent;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
   }
 }

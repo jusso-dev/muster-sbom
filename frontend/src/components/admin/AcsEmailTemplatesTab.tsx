@@ -144,7 +144,7 @@ export function AcsEmailTemplatesTab({ acs: initialAcs, templates, logs, onChang
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-              <Mail className="h-4 w-4 text-cyan-400" />
+              <Mail className="h-4 w-4 text-slate-500" aria-hidden="true" />
               Azure Communication Services (ACS) Email & Automated Nagging
             </h2>
             <p className="text-xs text-slate-400">

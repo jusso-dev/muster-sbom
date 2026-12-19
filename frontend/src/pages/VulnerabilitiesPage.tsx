@@ -28,6 +28,7 @@ import {
   Select,
   Spinner,
   Textarea,
+  PageHeader,
 } from '@/components/ui/primitives';
 import {
   formatDate,
@@ -35,9 +36,14 @@ import {
   priorityColorClass,
   severityBadgeClass,
   statusBadgeClass,
+  safeHref,
 } from '@/lib/utils';
 
 const STATUSES = ['New', 'Assigned', 'InProgress', 'Mitigated', 'AcceptedRisk', 'FalsePositive', 'Resolved'];
+
+function formatHoursShort(h: number): string {
+  return h < 48 ? `${h.toFixed(1)}h` : `${(h / 24).toFixed(1)}d`;
+}
 
 export function VulnerabilitiesPage() {
   const [searchParams] = useSearchParams();
@@ -59,6 +65,10 @@ export function VulnerabilitiesPage() {
   const [cveNowOnly, setCveNowOnly] = useState(false);
   const [minEpss, setMinEpss] = useState('');
   const [hasTicket, setHasTicket] = useState('');
+  const [verification, setVerification] = useState<'' | 'Pending' | 'Verified' | 'Rejected'>(
+    (searchParams.get('verification') as 'Pending' | 'Verified' | 'Rejected' | null) ?? '',
+  );
+  const [verifyNote, setVerifyNote] = useState('');
 
   // Selection & bulk triage
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -88,6 +98,7 @@ export function VulnerabilitiesPage() {
         cveNowOnly: cveNowOnly || undefined,
         minEpss: minEpss ? Number(minEpss) / 100 : undefined,
         hasTicket: hasTicket === '' ? undefined : hasTicket === 'true',
+        verification: verification || undefined,
       });
       setFindings(list);
     } finally {
@@ -110,11 +121,11 @@ export function VulnerabilitiesPage() {
 
   useEffect(() => {
     void loadFindings();
-  }, [severity, ecosystem, status, teamId, kevOnly, pwnWatchOnly, cveNowOnly, hasTicket]);
+  }, [severity, ecosystem, status, teamId, kevOnly, pwnWatchOnly, cveNowOnly, hasTicket, verification]);
 
-  const openDetail = async (id: string) => {
+  const openDetail = async (id: string, keepMessage = false) => {
     setActiveId(id);
-    setMessage(null);
+    if (!keepMessage) setMessage(null);
     const d = await api.getFinding(id);
     setDetail(d);
     setTriageStatus(d.finding.status);
@@ -181,15 +192,11 @@ export function VulnerabilitiesPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">Vulnerabilities & Threat Intel</h1>
-          <p className="text-sm text-slate-400">
-            Prioritised across CISA KEV, pwn.watch active exploitation, cve.now real-time tracking, FIRST EPSS, and direct dependency reachability.
-          </p>
-        </div>
-        <div className="text-xs text-slate-400">{findings.length} finding(s) matching filters</div>
-      </div>
+      <PageHeader
+        title="Findings"
+        description="Ranked by CISA KEV, active exploitation (pwn.watch, cve.now), EPSS and direct-dependency reachability."
+        actions={<span className="font-mono text-xs text-slate-400">{findings.length} matching</span>}
+      />
 
       {/* Filter bar */}
       <Card className="p-4 space-y-3">
@@ -259,6 +266,17 @@ export function VulnerabilitiesPage() {
               onChange={(e) => setMinEpss(e.target.value)}
             />
           </div>
+          <Select
+            aria-label="Fix verification"
+            className="w-48 py-1 text-xs"
+            value={verification}
+            onChange={(e) => setVerification(e.target.value as '' | 'Pending' | 'Verified' | 'Rejected')}
+          >
+            <option value="">Fix proof: Any</option>
+            <option value="Pending">Fixes awaiting verification</option>
+            <option value="Verified">Verified fixes</option>
+            <option value="Rejected">Rejected fixes (reopened)</option>
+          </Select>
           <Select className="w-36 py-1 text-xs" value={hasTicket} onChange={(e) => setHasTicket(e.target.value)}>
             <option value="">Ticket: Any</option>
             <option value="true">Has Ticket</option>
@@ -389,12 +407,23 @@ export function VulnerabilitiesPage() {
                       </td>
                       <td className="p-3 space-y-1">
                         <Badge className={statusBadgeClass(f.status)}>{f.status}</Badge>
+                        {f.verificationState === 'Pending' && (
+                          <span className="mt-1 block font-mono text-[10px] uppercase tracking-[0.06em] text-amber-300">Awaiting proof</span>
+                        )}
+                        {f.verificationState === 'Verified' && (
+                          <span className="mt-1 block font-mono text-[10px] uppercase tracking-[0.06em] text-emerald-300">
+                            Verified{f.verificationMethod === 'Rescan' ? ' by scan' : ''}
+                          </span>
+                        )}
+                        {f.verificationState === 'Rejected' && (
+                          <span className="mt-1 block font-mono text-[10px] uppercase tracking-[0.06em] text-red-300">Fix rejected</span>
+                        )}
                         {f.tickets.length > 0 && (
                           <div className="flex flex-wrap gap-1">
                             {f.tickets.map((t) => (
                               <a
                                 key={t.id}
-                                href={t.externalUrl}
+                                href={safeHref(t.externalUrl)}
                                 target="_blank"
                                 rel="noreferrer"
                                 onClick={(e) => e.stopPropagation()}
@@ -435,6 +464,130 @@ export function VulnerabilitiesPage() {
               </div>
             )}
 
+            {/* Response timeline: what MTTR is measured on for this finding */}
+            <div className="rounded-lg border border-slate-800 p-3 text-xs">
+              <div className="mb-2 font-mono text-[10px] uppercase tracking-[0.06em] text-slate-500">Remediation timeline</div>
+              <ol className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <li>
+                  <div className="text-slate-500">Disclosed</div>
+                  <div className="text-slate-200">{detail.finding.disclosedAt ? formatDateTime(detail.finding.disclosedAt) : 'Unknown'}</div>
+                </li>
+                <li>
+                  <div className="text-slate-500">Found by scan</div>
+                  <div className="text-slate-200">{formatDateTime(detail.finding.firstSeenAt)}</div>
+                </li>
+                <li>
+                  <div className="text-slate-500">Acknowledged</div>
+                  <div className="text-slate-200">
+                    {detail.finding.acknowledgedAt ? (
+                      <>
+                        {formatDateTime(detail.finding.acknowledgedAt)}
+                        {detail.finding.acknowledgedBy && <span className="block text-slate-500">by {detail.finding.acknowledgedBy}</span>}
+                      </>
+                    ) : (
+                      <span className="text-amber-300">Awaiting acknowledgement</span>
+                    )}
+                  </div>
+                </li>
+              </ol>
+              <ol className="mt-3 grid grid-cols-1 gap-2 border-t border-slate-800 pt-3 sm:grid-cols-3">
+                <li>
+                  <div className="text-slate-500">Fix claimed</div>
+                  <div className="text-slate-200">
+                    {detail.finding.resolutionClaimedAt ? (
+                      <>
+                        {formatDateTime(detail.finding.resolutionClaimedAt)}
+                        {detail.finding.resolutionClaimedBy && <span className="block text-slate-500">by {detail.finding.resolutionClaimedBy}</span>}
+                      </>
+                    ) : (
+                      <span className="text-slate-500">Not yet</span>
+                    )}
+                  </div>
+                </li>
+                <li className="sm:col-span-2">
+                  <div className="text-slate-500">Proof</div>
+                  <div className="text-slate-200">
+                    {detail.finding.verificationState === 'Verified' && (
+                      <span className="text-emerald-300">
+                        Verified {detail.finding.verificationMethod === 'Rescan' ? 'by scan' : `by ${detail.finding.verifiedBy}`}
+                        {detail.finding.verifiedAt && <> · {formatDateTime(detail.finding.verifiedAt)}</>}
+                      </span>
+                    )}
+                    {detail.finding.verificationState === 'Pending' && <span className="text-amber-300">Awaiting verification</span>}
+                    {detail.finding.verificationState === 'Rejected' && (
+                      <span className="text-red-300">Rejected by {detail.finding.verifiedBy?.startsWith('scan:') ? 'scan' : detail.finding.verifiedBy}; reopened</span>
+                    )}
+                    {!detail.finding.verificationState && <span className="text-slate-500">No fix claimed</span>}
+                    {detail.finding.verificationNote && <span className="mt-0.5 block text-slate-400">{detail.finding.verificationNote}</span>}
+                  </div>
+                </li>
+              </ol>
+              <div className="mt-2 text-slate-400">
+                {detail.finding.hoursToRemediate != null ? (
+                  <>
+                    Time to remediate: <span className="font-mono text-slate-200">{formatHoursShort(detail.finding.hoursToRemediate)}</span> (verified; counts towards MTTR)
+                  </>
+                ) : detail.finding.verificationState === 'Pending' ? (
+                  detail.finding.status === 'Mitigated'
+                    ? 'A scan cannot prove a mitigation. It counts towards MTTR once the security team confirms it.'
+                    : 'The fix will count towards MTTR once the next scan no longer finds this package, or the security team confirms it.'
+                ) : (
+                  'Marking this Resolved or Mitigated claims the fix. It counts towards MTTR once a scan or the security team proves it.'
+                )}
+                {detail.finding.hoursToAcknowledge != null && (
+                  <span className="block text-slate-500">Time to first response: {formatHoursShort(detail.finding.hoursToAcknowledge)}</span>
+                )}
+              </div>
+
+              {detail.finding.verificationState === 'Pending' && canAssignReports && (
+                <div className="mt-3 space-y-2 border-t border-slate-800 pt-3">
+                  <div className="font-medium text-white">Verify this fix</div>
+                  <Textarea
+                    aria-label="Verification note"
+                    rows={2}
+                    placeholder="Evidence or reason (required to reject), e.g. confirmed package 4.19.2 is deployed"
+                    value={verifyNote}
+                    onChange={(e) => setVerifyNote(e.target.value)}
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      onClick={async () => {
+                        try {
+                          const r = await api.verifyResolution(detail.finding.id, true, verifyNote || undefined);
+                          setMessage(r.message);
+                          setVerifyNote('');
+                          await openDetail(detail.finding.id, true);
+                          await loadFindings();
+                        } catch (e) {
+                          setMessage(e instanceof Error ? e.message : 'Could not verify');
+                        }
+                      }}
+                    >
+                      Confirm fix
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={async () => {
+                        try {
+                          const r = await api.verifyResolution(detail.finding.id, false, verifyNote || undefined);
+                          setMessage(r.message);
+                          setVerifyNote('');
+                          await openDetail(detail.finding.id, true);
+                          await loadFindings();
+                        } catch (e) {
+                          setMessage(e instanceof Error ? e.message : 'Could not reject');
+                        }
+                      }}
+                    >
+                      Reject and reopen
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* Threat Intel Banner */}
             <div className="flex flex-wrap items-center gap-2">
               <Badge className={`text-sm font-bold ${priorityColorClass(detail.finding.priorityScore)}`}>
@@ -448,7 +601,7 @@ export function VulnerabilitiesPage() {
               )}
               {detail.finding.pwnWatchActive && (
                 <a
-                  href={detail.finding.pwnWatchUrl ?? '#'}
+                  href={safeHref(detail.finding.pwnWatchUrl)}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center gap-1 rounded-md border border-rose-500/50 bg-rose-600/20 px-2 py-0.5 text-xs text-rose-200"
@@ -458,7 +611,7 @@ export function VulnerabilitiesPage() {
               )}
               {detail.finding.cveNowActive && (
                 <a
-                  href={detail.finding.cveNowUrl ?? '#'}
+                  href={safeHref(detail.finding.cveNowUrl)}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-600/20 px-2 py-0.5 text-xs text-amber-200"
@@ -514,8 +667,8 @@ export function VulnerabilitiesPage() {
                 </div>
 
                 {triageStatus === 'AcceptedRisk' && (
-                  <div className="space-y-2 rounded-lg border border-purple-500/30 bg-purple-950/20 p-3">
-                    <div className="text-xs font-semibold text-purple-200">
+                  <div className="space-y-2 rounded-lg border border-slate-700 bg-slate-950 p-3">
+                    <div className="text-xs font-semibold text-slate-200">
                       Risk Acceptance Justification & Mandatory Expiry
                     </div>
                     <Textarea
@@ -537,7 +690,7 @@ export function VulnerabilitiesPage() {
                 )}
 
                 {detail.finding.riskApprovedBy && (
-                  <div className="text-xs text-purple-300">
+                  <div className="text-xs text-slate-300">
                     Approved by {detail.finding.riskApprovedBy} until {formatDate(detail.finding.riskExpiresAt)} — {detail.finding.riskAcceptanceReason}
                   </div>
                 )}
@@ -548,7 +701,7 @@ export function VulnerabilitiesPage() {
             {canManageTeam && (
               <Card className="p-4 space-y-3">
                 <div className="text-xs font-semibold uppercase text-slate-400 flex items-center gap-1.5">
-                  <Ticket className="h-4 w-4 text-cyan-400" /> ServiceNow / Jira Tickets
+                  <Ticket className="h-4 w-4 text-slate-500" aria-hidden="true" /> ServiceNow / Jira Tickets
                 </div>
                 {detail.finding.tickets.map((t) => (
                   <div key={t.id} className="flex items-center justify-between text-xs rounded border border-slate-800 px-3 py-2">
@@ -556,7 +709,7 @@ export function VulnerabilitiesPage() {
                       <span className="font-semibold text-white">{t.externalKey}</span>{' '}
                       <span className="text-slate-400">({t.provider} · {t.externalStatus})</span>
                     </div>
-                    <a href={t.externalUrl} target="_blank" rel="noreferrer" className="text-indigo-400 hover:underline flex items-center gap-1">
+                    <a href={safeHref(t.externalUrl)} target="_blank" rel="noreferrer" className="text-indigo-400 hover:underline flex items-center gap-1">
                       Open <ExternalLink className="h-3 w-3" />
                     </a>
                   </div>

@@ -1,0 +1,46 @@
+/* Hallmark · genre: modern-minimal · macrostructure: Workbench (app shell) · theme: Cobalt (graphite variant)
+ * tone: technical · anchor hue: 258 (cool graphite) · accent: cobalt oklch(63% 0.18 256)
+ * enrichment: none · nav: N3 side-rail (collapses to top bar + sheet < 1024px) · footer: none (app)
+ */
+
+/* Locked tokens. Every colour and font in the app resolves to one of these.
+ * The Tailwind palette (slate / indigo / white / black) is remapped onto them in index.css,
+ * so existing utility classes inherit the system without per-file colour literals. */
+:root {
+  color-scheme: dark;
+
+  /* Graphite neutrals — cool, never zero-chroma, never #000/#fff */
+  --color-paper: oklch(16.5% 0.014 260);
+  --color-paper-2: oklch(21% 0.016 260);
+  --color-paper-3: oklch(25% 0.016 258);
+  --color-rule: oklch(28.5% 0.016 258);
+  --color-rule-strong: oklch(36% 0.016 258);
+  --color-neutral: oklch(58% 0.016 258);
+  --color-muted: oklch(70% 0.014 258);
+  --color-ink-2: oklch(80% 0.012 258);
+  --color-ink: oklch(94.5% 0.006 258);
+  --color-ink-max: oklch(98% 0.004 258);
+  --color-shadow: oklch(10% 0.012 260);
+
+  /* One signal accent — cobalt, dark-mode adjusted */
+  --color-accent: oklch(63% 0.18 256);
+  --color-accent-strong: oklch(54% 0.19 256);
+  --color-accent-soft: oklch(79% 0.11 256);
+  --color-focus: oklch(74% 0.15 256);
+
+  /* Type */
+  --font-display: 'Space Grotesk Variable', 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-body: 'Inter Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-code: 'JetBrains Mono Variable', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+
+  /* Radii — drawn with a ruler */
+  --radius-control: 6px;
+  --radius-surface: 10px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in: cubic-bezier(0.55, 0, 1, 0.45);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-fast: 120ms;
+  --dur-base: 200ms;
+}

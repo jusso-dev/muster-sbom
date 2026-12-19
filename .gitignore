@@ -14,3 +14,7 @@ dist/
 # Local secrets & OS files
 .env
 .DS_Store
+
+# Playwright
+frontend/test-results/
+frontend/playwright-report/

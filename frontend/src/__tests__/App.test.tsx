@@ -168,7 +168,7 @@ describe('SBOM Sentinel Frontend', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText('Security, Remediation & MTTR Overview')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { level: 1, name: 'Overview' })).toBeInTheDocument();
       expect(screen.getByText('10 / 12')).toBeInTheDocument();
       expect(screen.getByText('2 / 5')).toBeInTheDocument();
       expect(screen.getByText('Platform Engineering')).toBeInTheDocument();

@@ -19,6 +19,26 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete repository lay
 
 ---
 
+## Screenshots
+
+| Overview | Findings |
+|---|---|
+| ![Overview: key metrics, remediation aging, MTTR and per-team SLA compliance](docs/screenshots/overview.png) | ![Findings ranked by KEV, exploitation intel, EPSS and reachability](docs/screenshots/findings.png) |
+| **Finding detail** | **Repositories & SBOMs** |
+| ![Finding detail drawer with priority breakdown, triage and tickets](docs/screenshots/finding-detail.png) | ![Repository components and scan-to-scan dependency diff](docs/screenshots/repositories.png) |
+| **Team reports** | **Project access isolation** |
+| ![Team remediation inbox](docs/screenshots/team-reports.png) | ![Per-project access grants for teams, users and Entra groups](docs/screenshots/project-isolation.png) |
+| **Schedules** | **CVE sources & MTTR definition** |
+| ![Built-in scheduler with cron presets, time zones, next runs and run history](docs/screenshots/schedules.png) | ![Built-in and custom CVE sources and the MTTR clock-start setting](docs/screenshots/cve-sources.png) |
+| **Fix verification (proof of remediation)** | |
+| ![A claimed mitigation waiting for the security team to confirm or reject it](docs/screenshots/fix-verification.png) | |
+| **Sign in** | **Mobile (TeamLead, scoped to one project)** |
+| ![Entra ID SAML sign-in with local dev personas](docs/screenshots/login.png) | <img src="docs/screenshots/mobile-overview.png" alt="Mobile overview" width="280" /> |
+
+Screenshots use fictional demo data (Contoso) served by the Playwright API mock in `frontend/e2e/fixtures.ts`. Regenerate them with `cd frontend && npm run screenshots`.
+
+---
+
 ## Key Capabilities
 
 - **Native AOT .NET 11 Minimal APIs**: `WebApplication.CreateSlimBuilder`, source-generated `System.Text.Json` (`AppJsonSerializerContext`), explicit typed `Npgsql` data access (zero reflection), and advisory-locked embedded SQL migrations.
@@ -47,7 +67,7 @@ docker compose up --build
 
 Open **http://localhost:3000**. Because `ASPNETCORE_ENVIRONMENT=Development` and `ENABLE_DEV_MODE=true` are enabled in `.env.example`, you will see the **Local Development Mode** persona picker with 5 pre-mapped Entra ID test personas (`SecurityAdmin`, `SecurityAnalyst`, `TeamLead`, `TeamMember`, `ReadOnly`) and seeded demo repositories, SBOMs, and KEV/pwn.watch/cve.now findings.
 
-> **Production Safety**: `Auth:EnableDevMode` is hard-rejected at startup if `ASPNETCORE_ENVIRONMENT=Production`.
+> **Production Safety**: `Auth:EnableDevMode` is hard-rejected at startup if `ASPNETCORE_ENVIRONMENT=Production`. The default compose file publishes the UI and API on `127.0.0.1` only and does not publish PostgreSQL, so the dev persona login is not reachable from your network. Do not expose this Development stack on a shared network.
 
 ### Option B: Run Locally Without Docker
 
@@ -69,6 +89,18 @@ Prerequisites: `.NET 11 SDK`, `Node.js 22+`, `PostgreSQL 16+` (and optionally `s
    Open **http://localhost:5173**.
 
 ---
+
+### Frontend tests
+
+```bash
+cd frontend
+npm test                    # Vitest unit tests
+npx playwright install chromium
+npm run test:e2e            # Playwright e2e (desktop + mobile), API mocked, no backend needed
+npm run screenshots         # regenerate docs/screenshots/*.png
+```
+
+The e2e suite covers sign-in, the overview, KEV filtering, the finding drawer, repositories, settings tabs, mobile navigation, horizontal-overflow checks on every page, and team segmentation: a TeamLead and a TeamMember only see their own project's repositories and findings, and cannot reach Settings.
 
 ## Native AOT Build & Verification
 
@@ -126,6 +158,88 @@ npm run build
 3. Configure optional comma-separated wildcard filters (`Core*,Payments-*`) and poll interval (minutes). Click **Poll Now** to trigger immediate discovery and scanning.
 
 ---
+
+## Connecting GitHub (github.com and GitHub Enterprise Server)
+
+GitHub is a second source provider next to Azure DevOps. In **Settings → Source connections**, choose **GitHub** and enter the organisation or user URL, for example `https://github.com/my-org` or `https://ghes.example.com/my-org`.
+
+- **Personal access token:** a fine-grained PAT with *Contents: read* and *Metadata: read* on the repositories to scan. For a *user* account, a PAT lists only that user's public repositories; use an organisation connection or a GitHub App for private repositories.
+- **GitHub App (recommended):** create an app with *Contents: read* and *Metadata: read*, install it on the organisation, then enter the app's **client ID**, the **installation ID** and the app's **private key (PEM)**. Muster signs an RS256 JWT and uses short-lived (1 hour) installation tokens.
+- GitHub repositories are grouped by owner, so **project access grants apply per GitHub organisation or user**. The repo include/exclude filters and an optional **topic** filter narrow what is polled. Archived and empty repositories are skipped.
+- Clone URLs must be https on the connection's own host, and the token reaches git only through the environment of the git child process, never its arguments.
+- Each poll makes one API call per repository to read its HEAD commit. Very large organisations (thousands of repositories) should use a GitHub App and a longer poll interval.
+
+To scan from GitHub Actions instead, copy [`pipelines/github-actions-muster-scan.yml`](pipelines/github-actions-muster-scan.yml) to `.github/workflows/` in the repository. It reads `GITHUB_REPOSITORY`, `GITHUB_REF_NAME` and `GITHUB_SHA` automatically.
+
+## Scheduling (built in, configured in the UI)
+
+The Docker deployment schedules its own work, so it needs no external cron. A .NET background service (`JobSchedulerService`) reads the `scheduled_jobs` table every 15 seconds and runs whatever is due. Admins change schedules in **Settings → Schedules**:
+
+| Job | Default | What it does |
+|---|---|---|
+| Fetch CVE data: *each source* | per source (KEV every 2 h, OSV every 3 h, EPSS every 6 h, …) | Downloads the source and re-scores existing findings, with no re-clone |
+| Poll repositories | every 15 min | Azure DevOps + GitHub discovery; scans repos with new commits |
+| SLA breaches and risk-acceptance expiry | every 15 min | Flags overdue findings and reopens expired risk acceptances |
+| Verify claimed fixes | every 30 min | Rescans repos with Resolved claims waiting for proof (see MTTR below) |
+| Remediation reminder emails | weekdays 09:00 | ACS reminder emails |
+| Weekly team MTTR digest | Mondays 08:00 | One digest per team |
+| Sync ServiceNow / Jira ticket status | every 10 min | Two-way status sync by polling |
+| Purge expired sessions | hourly | Housekeeping |
+
+- Pick a preset ("Every 6 hours", "Weekdays at 09:00") or enter any 5-field cron. Choose an IANA **time zone**, for example `Australia/Sydney`; daylight saving is handled. The editor shows the next run times before you save.
+- **Run now** starts a job within 15 seconds. **History** lists each run with its trigger, its result and any error.
+- Guard rails: CVE sources can run at most every 15 minutes and repository polling at most every 5 minutes, so a schedule can't flood an external API.
+- Runs are leased in PostgreSQL, so you can run several Muster containers against one database and each job still runs once. A run that crashes gives up its lease after 30 minutes.
+- Only SecurityAdmins can edit schedules. SecurityAnalysts can view them and use **Run now**. Every change is written to the audit log.
+- Set `Workers__EnableBackgroundWorkers=false` to switch the scheduler off, for example when the Azure Functions host or the CLI does the work instead.
+
+## CVE sources (built-in and your own)
+
+**Settings → CVE sources & MTTR** lists the built-in sources (OSV/NVD/GHSA, CISA KEV, FIRST EPSS, pwn.watch, cve.now). Built-in sources can be paused but not deleted. Use **Add source** to add your own with no code:
+
+1. Enter a name, an `https://` URL and, if needed, an API key. The key is encrypted at rest and never sent along a redirect.
+2. Pick a format preset: **NVD CVE API 2.0**, **CVE JSON 5**, **KEV-style list**, **OSV list**, or **Generic JSON**. For Generic JSON, map dot-paths to the CVE ID, title, severity, CVSS, published date, advisory URL and optional known-exploited / actively-exploited flags, for example `vulnerabilities` → `cve.id`.
+3. **Test source** fetches once and shows the first records, without saving anything.
+4. Choose a fetch schedule and save. The source then appears under **Schedules** like any other job.
+
+Published dates from every source become the finding's **disclosed** date, which MTTR can start from.
+
+## How MTTR is calculated
+
+**MTTR = mean time to remediate, counting only fixes that have been proven.**
+
+```
+ disclosed / found ──► team marks Resolved or Mitigated ──► proof ──► counts towards MTTR
+   (clock starts)          (clock stops here)            ├─ clean rescan (automatic)
+                                                         └─ security team confirms
+                         still detected / rejected ──► reopened, clock keeps running
+```
+
+- **Clock start:** set in **Settings → CVE sources & MTTR**.
+  - *Disclosed or found, whichever is earlier* (default): the advisory's public disclosure date, or the first Muster scan that found it in the repository if that was earlier.
+  - *Public disclosure*: the disclosure date, falling back to first detection when no source knows it.
+  - *Found by a scan*: when a Muster scan first found it.
+- **Clock stop:** when the team marked the finding **Resolved** or **Mitigated** in Muster. A Jira or ServiceNow ticket closing also counts as a claim. The fix only counts towards MTTR once it is **proven**:
+  - **Automatic proof:** the next scan of the repository on a newer commit no longer detects the vulnerable package. The claim is verified and its time-to-remediate counts. The **Verify claimed fixes** job (default every 30 minutes, under **Schedules**) rescans repositories with unproven claims, so teams don't have to wait for their next commit.
+  - **Disproved automatically:** if a scan of a newer commit still detects the package, the claim is rejected, the finding is reopened, and the clock keeps running. A scan of the *same* commit the fix was claimed on just waits; the fix may not be pushed yet.
+  - **Confirmed by a person:** a scan can't prove a mitigation (a WAF rule, a disabled feature). Those claims wait for a SecurityAdmin or SecurityAnalyst to **Confirm fix** or **Reject and reopen** (a reason is required) in the finding drawer. Nobody can verify a fix they claimed themselves.
+- **Verification policy** (Settings → CVE sources & MTTR):
+  - *Automatic rescan, or security team confirms* (default).
+  - *Automatic rescan only*: code fixes must be proven by a scan; mitigations still need a person.
+  - *Security team confirms every fix*: scan results are shown as evidence only.
+- **Review window:** claims still unproven after this time (default 72 hours) are flagged on the dashboard as needing review.
+- **Queue:** **Findings → Fix proof: Fixes awaiting verification** lists every unproven claim. The dashboard links to it.
+- **Average:** over verified fixes only. Open findings, unproven claims and rejected claims are excluded and shown as separate counts. **Mean time to acknowledge** (disclosure or detection → first assignment or triage) is reported next to it as a responsiveness metric.
+- **Per finding:** each finding's drawer shows its **Remediation timeline** (disclosed → found → acknowledged → fix claimed → proof) and its own time to remediate. Team MTTR, emails and the weekly digest use the same rules.
+- **Upgrading:** migration `007` marks findings that were already Resolved or Mitigated as *awaiting verification*, so old unproven closures don't inflate MTTR. The next verification scan proves or reopens them; mitigations need a person.
+
+## Upgrade notes (security audit, December 2026)
+
+- **IdP-initiated SAML is now off by default.** Migration `004` turns `allow_idp_initiated` off, including on existing deployments. If users sign in from the Entra **My Apps** tile, turn it back on in **Settings → Entra ID SAML**. SP-initiated sign-in (the Muster login button) is not affected. Responses must now carry a bearer `SubjectConfirmation` whose Recipient is the ACS URL. Entra ID includes it by default.
+- SP-initiated SAML sets a short-lived `Secure; SameSite=None` binding cookie, so serve Muster over **HTTPS** (for example Tailscale Serve or a TLS proxy). Over plain `http://` only dev-persona sign-in works.
+- Inbound ServiceNow/Jira webhooks now **require a webhook secret**. Connectors without one keep two-way sync through polling only.
+- Editing a source connection's URL host, provider, auth type, client ID or tenant/installation ID requires re-entering its secret.
+- Project grants for a **User** are stored against the user's ID. Grants entered as an email address now require that the user has signed in once.
 
 ## Configuring ServiceNow & Jira Ticketing
 

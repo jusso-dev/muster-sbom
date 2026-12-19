@@ -124,7 +124,7 @@ export function ProjectAccessTab({ projects, users, teams, groupMappings, onChan
                           >
                             <div className="flex items-center gap-2 min-w-0">
                               {g.principalType === 'User' ? (
-                                <UserIcon className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+                                <UserIcon className="h-3.5 w-3.5 text-slate-500 shrink-0" />
                               ) : g.principalType === 'EntraGroup' ? (
                                 <Building2 className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
                               ) : (

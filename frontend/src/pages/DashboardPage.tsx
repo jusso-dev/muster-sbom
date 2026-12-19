@@ -17,7 +17,7 @@ import {
 import { api } from '@/api/client';
 import type { DashboardSummary } from '@/api/types';
 import { useAuth } from '@/auth/AuthContext';
-import { Badge, Button, Card, Spinner } from '@/components/ui/primitives';
+import { Badge, Button, Card, PageHeader, Spinner } from '@/components/ui/primitives';
 import { formatDateTime } from '@/lib/utils';
 
 function formatHours(hours?: number | null): string {
@@ -72,7 +72,7 @@ export function DashboardPage() {
       value: `${data.scannedRepositories} / ${data.totalRepositories}`,
       sub: `${data.totalComponents.toLocaleString()} SBOM components`,
       icon: GitBranch,
-      accent: 'text-indigo-400',
+      accent: 'text-slate-500',
     },
     {
       label: 'CISA KEV Findings',
@@ -86,14 +86,14 @@ export function DashboardPage() {
       value: data.openFindings,
       sub: `${data.criticalFindings} Crit · ${data.highFindings} High · Avg age ${formatHours(data.avgOpenAgeHours)}`,
       icon: ShieldAlert,
-      accent: 'text-orange-400',
+      accent: 'text-slate-500',
     },
     {
-      label: 'Mean Time to Remediate',
+      label: 'MTTR (verified fixes)',
       value: formatHours(data.overallMttrHours),
-      sub: `Crit: ${formatHours(data.criticalMttrHours)} · High: ${formatHours(data.highMttrHours)}`,
+      sub: `Crit: ${formatHours(data.criticalMttrHours)} · High: ${formatHours(data.highMttrHours)} · ${data.mttr?.verifiedFixes ?? 0} verified`,
       icon: Timer,
-      accent: 'text-cyan-400',
+      accent: 'text-slate-500',
     },
     {
       label: 'Overdue SLAs',
@@ -109,58 +109,63 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">Security, Remediation & MTTR Overview</h1>
-          <p className="text-sm text-slate-400">
-            Real-time supply-chain posture, outstanding remediation aging, and Mean Time to Remediate (MTTR) across scoped projects and teams.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Link
-            to="/vulnerabilities?kev=1"
-            className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300 hover:bg-red-500/25"
-          >
-            View {data.kevFindings} KEV Findings
-          </Link>
-          <Link
-            to="/reports"
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
-          >
-            Team Reports ({data.openReports})
-          </Link>
-        </div>
-      </div>
+      <PageHeader
+        title="Overview"
+        description="Supply-chain posture, open remediation and time-to-fix across the projects and teams you can access."
+        actions={
+          <>
+            <Link
+              to="/vulnerabilities?kev=1"
+              className={
+                data.kevFindings > 0
+                  ? 'whitespace-nowrap rounded-md border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 transition-colors duration-150 hover:bg-red-500/20'
+                  : 'whitespace-nowrap rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors duration-150 hover:bg-slate-900'
+              }
+            >
+              {data.kevFindings} KEV findings
+            </Link>
+            <Link
+              to="/reports"
+              className="whitespace-nowrap rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors duration-150 hover:bg-slate-900"
+            >
+              Team reports ({data.openReports})
+            </Link>
+          </>
+        }
+      />
 
       {nudgeBanner && (
-        <div className="rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-4 py-2.5 text-xs text-indigo-200">
+        <div role="status" className="rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-4 py-2.5 text-xs text-indigo-200">
           {nudgeBanner}
         </div>
       )}
 
-      {/* Primary KPI Cards */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      {/* Primary readout strip */}
+      <section
+        aria-label="Key metrics"
+        className="grid grid-cols-1 overflow-hidden rounded-xl border border-slate-800 bg-slate-900 sm:grid-cols-2 lg:grid-cols-5 [&>*]:border-slate-800 max-lg:[&>*:not(:last-child)]:border-b sm:max-lg:[&>*:nth-child(odd):not(:last-child)]:border-r lg:[&>*:not(:last-child)]:border-r"
+      >
         {kpis.map((k) => {
           const Icon = k.icon;
           return (
-            <Card key={k.label} className="p-4">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-400">{k.label}</span>
-                <Icon className={`h-4 w-4 ${k.accent}`} />
+            <div key={k.label} className="min-w-0 p-4">
+              <div className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.06em] text-slate-500">
+                <Icon className={`h-3.5 w-3.5 ${k.accent}`} aria-hidden="true" />
+                <span className="truncate">{k.label}</span>
               </div>
-              <div className="mt-2 text-2xl font-bold text-white">{k.value}</div>
-              <div className="mt-1 text-xs text-slate-400">{k.sub}</div>
-            </Card>
+              <div className="mt-2 font-display text-[1.75rem] font-semibold leading-none text-white tabular-nums">{k.value}</div>
+              <div className="mt-2 text-xs text-slate-400">{k.sub}</div>
+            </div>
           );
         })}
-      </div>
+      </section>
 
       {/* Outstanding Remediation Aging + Threat Intel Pulse + Ecosystem Breakdown */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <Card className="p-5 space-y-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-              <TrendingUp className="h-4 w-4 text-amber-400" />
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+              <TrendingUp className="h-4 w-4 text-slate-500" aria-hidden="true" />
               Outstanding Remediation Aging
             </h2>
             <span className="text-xs text-slate-400">Avg {formatHours(data.avgOpenAgeHours)}</span>
@@ -181,7 +186,7 @@ export function DashboardPage() {
                           ? 'bg-orange-500'
                           : b.bucket.includes('7-30')
                             ? 'bg-amber-400'
-                            : 'bg-cyan-500'
+                            : 'bg-slate-500'
                     }`}
                     style={{ width: `${b.count === 0 ? 0 : Math.max(4, Math.round((b.count / maxAge) * 100))}%` }}
                   />
@@ -192,10 +197,27 @@ export function DashboardPage() {
         </Card>
 
         <Card className="p-5 space-y-4">
-          <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-            <Radio className="h-4 w-4 text-rose-400" />
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Radio className="h-4 w-4 text-slate-500" aria-hidden="true" />
             MTTR & Threat-Intel Breakdown
           </h2>
+          {data.mttr && (
+            <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs leading-relaxed text-slate-400">
+              <div className="mb-1 font-mono text-[10px] uppercase tracking-[0.06em] text-slate-500">How MTTR is calculated</div>
+              {data.mttr.description} Based on {data.mttr.verifiedFixes ?? 0} verified fix(es).
+              <div className="mt-2 grid grid-cols-1 gap-1 sm:grid-cols-2">
+                <Link to="/vulnerabilities?verification=Pending" className="text-amber-300 underline-offset-2 hover:underline">
+                  {data.mttr.awaitingVerification ?? 0} fix(es) awaiting proof
+                  {(data.mttr.awaitingVerificationOverdue ?? 0) > 0 && <> · {data.mttr.awaitingVerificationOverdue} need review</>}
+                </Link>
+                <span>{data.mttr.rejectedLast30Days ?? 0} claimed fix(es) rejected in 30 days</span>
+                <span>
+                  Mean time to acknowledge: <span className="font-mono text-slate-200">{formatHours(data.mttr.meanTimeToAcknowledgeHours)}</span>
+                </span>
+                <span>{data.mttr.awaitingAcknowledgement} finding(s) not yet acknowledged</span>
+              </div>
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
               <div className="text-slate-400">Overall MTTR</div>
@@ -207,12 +229,12 @@ export function DashboardPage() {
             </div>
             <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
               <div className="text-slate-400">pwn.watch / cve.now</div>
-              <div className="mt-1 text-lg font-bold text-rose-300">
+              <div className="mt-1 text-lg font-bold text-slate-100">
                 {data.pwnWatchHits} / {data.cveNowHits}
               </div>
             </div>
             <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-              <div className="text-slate-400">Remediated Total</div>
+              <div className="text-slate-400">Verified fixes</div>
               <div className="mt-1 text-lg font-bold text-emerald-400">
                 {data.remediatedCount} ({data.remediationRatePercent}%)
               </div>
@@ -221,8 +243,8 @@ export function DashboardPage() {
         </Card>
 
         <Card className="p-5 space-y-4">
-          <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-            <Layers className="h-4 w-4 text-indigo-400" />
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Layers className="h-4 w-4 text-slate-500" aria-hidden="true" />
             Ecosystem Breakdown
           </h2>
           {data.ecosystemBreakdown.length === 0 ? (
@@ -251,8 +273,8 @@ export function DashboardPage() {
       {/* Per-Team Outstanding Remediation, MTTR & SLA Compliance Scorecard */}
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+            <CheckCircle2 className="h-4 w-4 text-slate-500" aria-hidden="true" />
             Team Outstanding Remediation, MTTR & SLA Compliance
           </h2>
           <span className="text-xs text-slate-400">Scoped to your accessible projects & teams</span>
@@ -270,7 +292,7 @@ export function DashboardPage() {
                   <th className="py-2 pr-3">Crit / KEV</th>
                   <th className="py-2 pr-3">Overdue</th>
                   <th className="py-2 pr-3">Remediated</th>
-                  <th className="py-2 pr-3">Team MTTR</th>
+                  <th className="py-2 pr-3" title="Mean time from disclosure or first detection to a verified fix">Team MTTR</th>
                   <th className="py-2 pr-3">Avg Open Age</th>
                   <th className="py-2 pr-3">SLA Compliance</th>
                   {canAssignReports && <th className="py-2 text-right">Escalate</th>}
@@ -282,7 +304,7 @@ export function DashboardPage() {
                     <td className="py-3 pr-3 font-semibold text-white">{t.teamName}</td>
                     <td className="py-3 pr-3 font-mono text-slate-200">{t.openFindings}</td>
                     <td className="py-3 pr-3">
-                      <span className="text-orange-300 font-medium">{t.criticalOpen}</span>
+                      <span className="text-slate-100 font-medium">{t.criticalOpen}</span>
                       {' / '}
                       <span className={t.kevOpen > 0 ? 'text-red-400 font-bold' : 'text-slate-400'}>
                         {t.kevOpen} KEV
@@ -298,7 +320,7 @@ export function DashboardPage() {
                       )}
                     </td>
                     <td className="py-3 pr-3 font-mono text-emerald-300">{t.resolvedFindings}</td>
-                    <td className="py-3 pr-3 font-mono font-semibold text-cyan-300">
+                    <td className="py-3 pr-3 font-mono font-semibold text-slate-100">
                       {formatHours(t.mttrHours)}
                     </td>
                     <td className="py-3 pr-3 font-mono text-slate-300">
@@ -347,8 +369,8 @@ export function DashboardPage() {
       {/* Recent Scan Jobs */}
       <Card className="p-5 space-y-4">
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-            <Activity className="h-4 w-4 text-cyan-400" />
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Activity className="h-4 w-4 text-slate-500" aria-hidden="true" />
             Recent Scan Activity
           </h2>
           <Link to="/repositories" className="text-xs text-indigo-400 hover:underline">

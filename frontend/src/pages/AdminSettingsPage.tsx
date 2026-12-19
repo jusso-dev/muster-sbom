@@ -12,6 +12,7 @@ import {
   History,
   FolderLock,
   Mail,
+  CalendarClock,
 } from 'lucide-react';
 import { api } from '@/api/client';
 import type {
@@ -30,14 +31,18 @@ import type {
   TicketingConnector,
   UserRecord,
 } from '@/api/types';
-import { Badge, Button, Card, Input, Select, Spinner, Textarea } from '@/components/ui/primitives';
+import { Badge, Button, Card, Input, Select, Spinner, Textarea, PageHeader } from '@/components/ui/primitives';
 import { ProjectAccessTab } from '@/components/admin/ProjectAccessTab';
 import { AcsEmailTemplatesTab } from '@/components/admin/AcsEmailTemplatesTab';
+import { SchedulesTab } from '@/components/admin/SchedulesTab';
+import { CveSourcesTab } from '@/components/admin/CveSourcesTab';
+import { useAuth } from '@/auth/AuthContext';
 import { formatDateTime } from '@/lib/utils';
 
-type Tab = 'saml' | 'projects' | 'teams' | 'azdo' | 'feeds' | 'acs' | 'ticketing' | 'notifications' | 'audit';
+type Tab = 'saml' | 'projects' | 'teams' | 'azdo' | 'feeds' | 'schedules' | 'acs' | 'ticketing' | 'notifications' | 'audit';
 
 export function AdminSettingsPage() {
+  const { isSecurityAdmin } = useAuth();
   const [tab, setTab] = useState<Tab>('saml');
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState<string | null>(null);
@@ -61,6 +66,7 @@ export function AdminSettingsPage() {
   const [newMapping, setNewMapping] = useState({ entraGroupId: '', groupDisplayName: '', role: 'TeamMember', teamId: '' });
   const [newTeam, setNewTeam] = useState({ name: '', description: '', entraGroupId: '', notificationEmails: '' });
   const [newOrg, setNewOrg] = useState({
+    provider: 'AzureDevOps' as 'AzureDevOps' | 'GitHub',
     name: '', organizationUrl: 'https://dev.azure.com/', authType: 'Pat', secret: '',
     tenantId: '', clientId: '', includeProjectsFilter: '', excludeProjectsFilter: '',
     includeReposFilter: '', excludeReposFilter: '', tagFilter: '', pollIntervalMinutes: 60, isEnabled: true,
@@ -139,8 +145,9 @@ export function AdminSettingsPage() {
     { key: 'projects', label: 'Project Access Isolation', icon: FolderLock },
     { key: 'acs', label: 'ACS Email & Templates', icon: Mail },
     { key: 'teams', label: 'Teams & SLAs', icon: Users },
-    { key: 'azdo', label: 'Azure DevOps Orgs', icon: GitBranch },
-    { key: 'feeds', label: 'Threat-Intel Feeds', icon: Radio },
+    { key: 'azdo', label: 'Source connections', icon: GitBranch },
+    { key: 'feeds', label: 'CVE sources & MTTR', icon: Radio },
+    { key: 'schedules', label: 'Schedules', icon: CalendarClock },
     { key: 'ticketing', label: 'ServiceNow & Jira', icon: Ticket },
     { key: 'notifications', label: 'Webhooks & Chat', icon: Bell },
     { key: 'audit', label: 'Audit Log', icon: History },
@@ -150,34 +157,35 @@ export function AdminSettingsPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">Admin Settings</h1>
-          <p className="text-sm text-slate-400">
-            Configure Entra ID SAML SSO, group-to-role mappings, Azure DevOps connectors, threat-intel feeds, ticketing & notifications.
-          </p>
-        </div>
-        {banner && (
-          <Badge className="bg-emerald-500/15 text-emerald-300 border-emerald-500/40 px-3 py-1">
-            {banner}
-          </Badge>
-        )}
-      </div>
+      <PageHeader
+        title="Settings"
+        description="Entra ID SAML and group-to-role mappings, project access, Azure DevOps and GitHub connections, threat-intel feeds, ticketing, email and notifications."
+        actions={
+          banner && (
+            <span role="status" className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-300">
+              {banner}
+            </span>
+          )
+        }
+      />
 
-      <div className="flex flex-wrap gap-1.5 border-b border-slate-800 pb-3">
+      <div role="tablist" aria-label="Settings sections" className="-mx-4 flex gap-1 overflow-x-auto border-b border-slate-800 px-4 sm:mx-0 sm:px-0">
         {tabs.map((t) => {
           const Icon = t.icon;
+          const active = tab === t.key;
           return (
             <button
               key={t.key}
+              role="tab"
+              aria-selected={active}
               onClick={() => setTab(t.key)}
-              className={`flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium cursor-pointer transition ${
-                tab === t.key
-                  ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/40'
-                  : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'
+              className={`-mb-px flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2.5 text-xs font-medium cursor-pointer transition-colors duration-150 ${
+                active
+                  ? 'border-indigo-500 text-white'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Icon className="h-3.5 w-3.5" />
+              <Icon className="h-3.5 w-3.5" aria-hidden="true" />
               {t.label}
             </button>
           );
@@ -368,7 +376,7 @@ export function AdminSettingsPage() {
                   <div className="text-slate-400">{t.description}</div>
                   <div className="mt-1 text-[11px] text-slate-500">
                     SLAs: KEV {t.defaultSlaKevDays}d · Crit {t.defaultSlaCriticalDays}d · High {t.defaultSlaHighDays}d
-                    {t.notificationEmails && <span className="ml-2 text-cyan-400">Emails: {t.notificationEmails}</span>}
+                    {t.notificationEmails && <span className="ml-2 text-slate-300">Emails: {t.notificationEmails}</span>}
                   </div>
                 </div>
                 <button
@@ -406,19 +414,25 @@ export function AdminSettingsPage() {
         </div>
       )}
 
-      {/* Azure DevOps Organisations */}
+      {/* Source connections: Azure DevOps organisations and GitHub organisations/users */}
       {tab === 'azdo' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <Card className="p-5 space-y-3">
-            <h2 className="text-sm font-semibold text-white">Connected Azure DevOps Organisations</h2>
+            <h2 className="text-sm font-semibold text-white">Connected sources</h2>
+            {orgs.length === 0 && <p className="text-xs text-slate-500">No Azure DevOps or GitHub connections yet.</p>}
             {orgs.map((o) => (
               <div key={o.id} className="rounded-lg border border-slate-800 p-3 text-xs space-y-2">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="font-semibold text-white">{o.name}</div>
-                    <div className="text-slate-400">{o.organizationUrl} ({o.authType})</div>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-white">{o.name}</span>
+                      <span className="rounded border border-slate-700 px-1.5 py-px font-mono text-[10px] uppercase tracking-[0.06em] text-slate-400">
+                        {o.provider === 'GitHub' ? 'GitHub' : 'Azure DevOps'}
+                      </span>
+                    </div>
+                    <div className="truncate text-slate-400">{o.organizationUrl} ({o.authType === 'GitHubApp' ? 'GitHub App' : o.authType})</div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex shrink-0 items-center gap-2">
                     <Button
                       size="sm"
                       variant="secondary"
@@ -432,9 +446,10 @@ export function AdminSettingsPage() {
                         }
                       }}
                     >
-                      <RefreshCw className="h-3 w-3" /> Poll Now
+                      <RefreshCw className="h-3 w-3" /> Poll now
                     </Button>
                     <button
+                      aria-label={`Delete ${o.name}`}
                       onClick={() => void api.deleteAzDoOrg(o.id).then(loadAll)}
                       className="text-slate-500 hover:text-red-400 cursor-pointer"
                     >
@@ -451,85 +466,135 @@ export function AdminSettingsPage() {
           </Card>
 
           <Card className="p-5 space-y-3 text-xs">
-            <h2 className="text-sm font-semibold text-white">Connect Azure DevOps Organisation</h2>
-            <Input placeholder="Display Name" value={newOrg.name} onChange={(e) => setNewOrg({ ...newOrg, name: e.target.value })} />
-            <Input placeholder="https://dev.azure.com/my-org" value={newOrg.organizationUrl} onChange={(e) => setNewOrg({ ...newOrg, organizationUrl: e.target.value })} />
+            <h2 className="text-sm font-semibold text-white">Connect a source</h2>
+            <div role="radiogroup" aria-label="Source provider" className="grid grid-cols-2 gap-1 rounded-lg border border-slate-800 p-1">
+              {(['AzureDevOps', 'GitHub'] as const).map((p) => (
+                <button
+                  key={p}
+                  role="radio"
+                  aria-checked={newOrg.provider === p}
+                  onClick={() =>
+                    setNewOrg({
+                      ...newOrg,
+                      provider: p,
+                      authType: 'Pat',
+                      organizationUrl: p === 'GitHub' ? 'https://github.com/' : 'https://dev.azure.com/',
+                    })
+                  }
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors duration-150 ${
+                    newOrg.provider === p ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {p === 'GitHub' ? 'GitHub' : 'Azure DevOps'}
+                </button>
+              ))}
+            </div>
+            <Input aria-label="Display name" placeholder="Display name" value={newOrg.name} onChange={(e) => setNewOrg({ ...newOrg, name: e.target.value })} />
+            <Input
+              aria-label="Organisation URL"
+              placeholder={newOrg.provider === 'GitHub' ? 'https://github.com/my-org (or https://ghes.example.com/my-org)' : 'https://dev.azure.com/my-org'}
+              value={newOrg.organizationUrl}
+              onChange={(e) => setNewOrg({ ...newOrg, organizationUrl: e.target.value })}
+            />
             <div className="grid grid-cols-2 gap-2">
-              <Select value={newOrg.authType} onChange={(e) => setNewOrg({ ...newOrg, authType: e.target.value })}>
-                <option value="Pat">Personal Access Token (PAT)</option>
-                <option value="ServicePrincipal">Entra Service Principal</option>
-                <option value="WorkloadIdentity">Entra Workload Identity</option>
+              <Select aria-label="Authentication" value={newOrg.authType} onChange={(e) => setNewOrg({ ...newOrg, authType: e.target.value })}>
+                {newOrg.provider === 'GitHub' ? (
+                  <>
+                    <option value="Pat">Personal access token</option>
+                    <option value="GitHubApp">GitHub App</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="Pat">Personal Access Token (PAT)</option>
+                    <option value="ServicePrincipal">Entra Service Principal</option>
+                    <option value="WorkloadIdentity">Entra Workload Identity</option>
+                  </>
+                )}
               </Select>
               <Input
                 type="number"
+                aria-label="Poll interval in minutes"
                 placeholder="Poll interval (min)"
                 value={newOrg.pollIntervalMinutes}
                 onChange={(e) => setNewOrg({ ...newOrg, pollIntervalMinutes: Number(e.target.value) })}
               />
             </div>
-            <Input
-              type="password"
-              placeholder={newOrg.authType === 'Pat' ? 'Azure DevOps PAT (encrypted at rest)' : 'Client Secret (optional for Workload Identity)'}
-              value={newOrg.secret}
-              onChange={(e) => setNewOrg({ ...newOrg, secret: e.target.value })}
-            />
+            {newOrg.provider === 'GitHub' && newOrg.authType === 'GitHubApp' && (
+              <div className="grid grid-cols-2 gap-2">
+                <Input aria-label="GitHub App client ID" placeholder="App client ID (Iv1.…)" value={newOrg.clientId} onChange={(e) => setNewOrg({ ...newOrg, clientId: e.target.value })} />
+                <Input aria-label="Installation ID" placeholder="Installation ID" inputMode="numeric" value={newOrg.tenantId} onChange={(e) => setNewOrg({ ...newOrg, tenantId: e.target.value })} />
+              </div>
+            )}
+            {newOrg.provider === 'GitHub' && newOrg.authType === 'GitHubApp' ? (
+              <Textarea
+                aria-label="GitHub App private key"
+                rows={4}
+                className="font-mono text-[11px]"
+                placeholder="-----BEGIN RSA PRIVATE KEY----- (encrypted at rest)"
+                value={newOrg.secret}
+                onChange={(e) => setNewOrg({ ...newOrg, secret: e.target.value })}
+              />
+            ) : (
+              <Input
+                type="password"
+                aria-label="Secret"
+                placeholder={
+                  newOrg.provider === 'GitHub'
+                    ? 'Fine-grained PAT with Contents: read and Metadata: read (encrypted at rest)'
+                    : newOrg.authType === 'Pat'
+                      ? 'Azure DevOps PAT (encrypted at rest)'
+                      : 'Client Secret (optional for Workload Identity)'
+                }
+                value={newOrg.secret}
+                onChange={(e) => setNewOrg({ ...newOrg, secret: e.target.value })}
+              />
+            )}
             <div className="grid grid-cols-2 gap-2">
-              <Input placeholder="Include projects (e.g. Core*,Fin*)" value={newOrg.includeProjectsFilter} onChange={(e) => setNewOrg({ ...newOrg, includeProjectsFilter: e.target.value })} />
-              <Input placeholder="Exclude repos (e.g. *-archive)" value={newOrg.excludeReposFilter} onChange={(e) => setNewOrg({ ...newOrg, excludeReposFilter: e.target.value })} />
+              <Input
+                aria-label={newOrg.provider === 'GitHub' ? 'Include repos' : 'Include projects'}
+                placeholder={newOrg.provider === 'GitHub' ? 'Include repos (e.g. api-*,web-*)' : 'Include projects (e.g. Core*,Fin*)'}
+                value={newOrg.provider === 'GitHub' ? newOrg.includeReposFilter : newOrg.includeProjectsFilter}
+                onChange={(e) =>
+                  setNewOrg(
+                    newOrg.provider === 'GitHub'
+                      ? { ...newOrg, includeReposFilter: e.target.value }
+                      : { ...newOrg, includeProjectsFilter: e.target.value },
+                  )
+                }
+              />
+              <Input aria-label="Exclude repos" placeholder="Exclude repos (e.g. *-archive)" value={newOrg.excludeReposFilter} onChange={(e) => setNewOrg({ ...newOrg, excludeReposFilter: e.target.value })} />
             </div>
+            {newOrg.provider === 'GitHub' && (
+              <Input aria-label="Topic filter" placeholder="Only repos with topic (optional, e.g. production)" value={newOrg.tagFilter} onChange={(e) => setNewOrg({ ...newOrg, tagFilter: e.target.value })} />
+            )}
             <Button
               size="sm"
               onClick={async () => {
-                await api.createAzDoOrg(newOrg);
-                notify('Azure DevOps organisation connected.');
-                await loadAll();
+                try {
+                  await api.createAzDoOrg(newOrg);
+                  notify(newOrg.provider === 'GitHub' ? 'GitHub connection added.' : 'Azure DevOps organisation connected.');
+                  await loadAll();
+                } catch (e) {
+                  notify(e instanceof Error ? e.message : 'Could not add connection');
+                }
               }}
             >
-              <Plus className="h-3.5 w-3.5" /> Add Organisation
+              <Plus className="h-3.5 w-3.5" /> Add connection
             </Button>
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              {newOrg.provider === 'GitHub'
+                ? 'GitHub repositories are grouped by owner, so project access grants apply per GitHub organisation or user. Archived and empty repositories are skipped.'
+                : 'Projects map to project access grants. Empty and disabled repositories are skipped.'}
+            </p>
           </Card>
         </div>
       )}
 
-      {/* Threat Intel Feeds */}
-      {tab === 'feeds' && (
-        <Card className="p-5 space-y-3">
-          <h2 className="text-sm font-semibold text-white">Threat-Intelligence Feeds (Pluggable IThreatIntelFeed)</h2>
-          <div className="divide-y divide-slate-800">
-            {feeds.map((f) => (
-              <div key={f.id} className="flex flex-wrap items-center justify-between gap-4 py-3 text-xs">
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-white">{f.displayName}</span>
-                    <Badge>{f.feedType}</Badge>
-                    {f.hasApiKey && <Badge className="bg-emerald-500/15 text-emerald-300 border-emerald-500/30">API Key Stored</Badge>}
-                  </div>
-                  <div className="font-mono text-[11px] text-slate-400">{f.endpointUrl}</div>
-                  <div className="text-[11px] text-slate-500">
-                    Every {f.syncIntervalMinutes}m · {f.lastRecordCount} records · Last synced {formatDateTime(f.lastSyncedAt)}
-                    {f.lastError && <span className="text-red-400 ml-2">{f.lastError}</span>}
-                  </div>
-                </div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={async () => {
-                    try {
-                      const r = await api.syncThreatFeed(f.providerKey);
-                      notify(r.message);
-                      await loadAll();
-                    } catch (e) {
-                      notify(e instanceof Error ? e.message : 'Sync failed');
-                    }
-                  }}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" /> Sync & Re-evaluate
-                </Button>
-              </div>
-            ))}
-          </div>
-        </Card>
-      )}
+      {/* CVE sources (built-in + user-added) and the MTTR definition */}
+      {tab === 'feeds' && <CveSourcesTab feeds={feeds} canEdit={isSecurityAdmin} notify={notify} reload={loadAll} />}
+
+      {/* Built-in job scheduler */}
+      {tab === 'schedules' && <SchedulesTab canEdit={isSecurityAdmin} notify={notify} />}
 
       {/* Ticketing Connectors & Auto Rules */}
       {tab === 'ticketing' && (

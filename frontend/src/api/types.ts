@@ -41,6 +41,7 @@ export interface TeamSlaSummary {
   avgOpenAgeHours: number;
   slaCompliancePercent: number;
   notificationEmails: string;
+  awaitingAcknowledgement?: number;
 }
 
 export interface EcosystemCount {
@@ -89,6 +90,72 @@ export interface DashboardSummary {
   teamSlaCompliance: TeamSlaSummary[];
   recentScans: ScanJobSummary[];
   ecosystemBreakdown: EcosystemCount[];
+  mttr?: MttrDefinition | null;
+}
+
+/** How MTTR is calculated. Shown next to every MTTR figure. */
+export interface MttrDefinition {
+  startMode: MttrStartMode;
+  description: string;
+  acknowledgedCount: number;
+  awaitingAcknowledgement: number;
+  awaitingAverageAgeHours?: number | null;
+  verificationPolicy?: VerificationPolicy;
+  verifiedFixes?: number;
+  awaitingVerification?: number;
+  awaitingVerificationOverdue?: number;
+  rejectedLast30Days?: number;
+  meanTimeToAcknowledgeHours?: number | null;
+}
+
+export type VerificationPolicy = 'RescanOrAdmin' | 'RescanOnly' | 'AdminOnly';
+
+export type MttrStartMode = 'EarliestOfDisclosedOrFound' | 'Disclosed' | 'Found';
+
+export interface MttrSettings {
+  startMode: MttrStartMode;
+  description: string;
+  options: { value: MttrStartMode; label: string; description: string }[];
+  verificationPolicy: VerificationPolicy;
+  verificationOptions: { value: VerificationPolicy; label: string; description: string }[];
+  reviewWindowHours: number;
+}
+
+export interface ScheduledJob {
+  key: string;
+  displayName: string;
+  jobType: 'RepoPoll' | 'FeedSync' | 'TicketSync' | 'SlaCheck' | 'Nag' | 'WeeklyDigest' | 'SessionPurge';
+  target?: string | null;
+  cronExpression: string;
+  timeZone: string;
+  isEnabled: boolean;
+  nextRunAt?: string | null;
+  lastRunAt?: string | null;
+  lastStatus?: string | null;
+  lastDurationMs?: number | null;
+  lastMessage?: string | null;
+  runRequested: boolean;
+  updatedBy: string;
+  updatedAt: string;
+  upcomingRuns: string[];
+}
+
+export interface JobRun {
+  id: number;
+  jobKey: string;
+  trigger: string;
+  triggeredBy: string;
+  startedAt: string;
+  finishedAt?: string | null;
+  status: string;
+  message?: string | null;
+}
+
+export interface CveSourceTestResult {
+  ok: boolean;
+  message: string;
+  count: number;
+  sample: { cveId: string; title: string; severity: string; cvss?: number | null; publishedAt?: string | null; knownExploited: boolean }[];
 }
 
 export interface RepositoryListItem {
@@ -212,6 +279,19 @@ export interface FindingListItem {
   firstSeenAt: string;
   lastSeenAt: string;
   updatedAt: string;
+  disclosedAt?: string | null;
+  acknowledgedAt?: string | null;
+  acknowledgedBy?: string | null;
+  mttrStartAt?: string | null;
+  hoursToAcknowledge?: number | null;
+  resolutionClaimedAt?: string | null;
+  resolutionClaimedBy?: string | null;
+  verificationState?: 'Pending' | 'Verified' | 'Rejected' | null;
+  verificationMethod?: 'Rescan' | 'AdminConfirmed' | null;
+  verifiedAt?: string | null;
+  verifiedBy?: string | null;
+  verificationNote?: string | null;
+  hoursToRemediate?: number | null;
 }
 
 export interface PriorityBreakdown {
@@ -334,6 +414,7 @@ export interface GroupRoleMapping {
 
 export interface AzureDevOpsOrg {
   id: string;
+  provider?: 'AzureDevOps' | 'GitHub';
   name: string;
   organizationUrl: string;
   authType: string;

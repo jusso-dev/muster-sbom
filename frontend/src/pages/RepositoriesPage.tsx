@@ -13,7 +13,7 @@ import {
 import { api } from '@/api/client';
 import type { RepositoryDetail, RepositoryListItem, SbomComponent, SbomDiff } from '@/api/types';
 import { useAuth } from '@/auth/AuthContext';
-import { Badge, Button, Card, Input, Select, Spinner } from '@/components/ui/primitives';
+import { Badge, Button, Card, Input, Select, Spinner, PageHeader } from '@/components/ui/primitives';
 import { ReportAssignmentDrawer } from '@/components/ReportAssignmentDrawer';
 import { formatDateTime } from '@/lib/utils';
 
@@ -82,19 +82,17 @@ export function RepositoriesPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">Repositories & SBOMs</h1>
-          <p className="text-sm text-slate-400">
-            Browse Azure DevOps repositories, inspect CycloneDX/SPDX components, view dependency diffs, and export SBOMs.
-          </p>
-        </div>
-        {toast && (
-          <Badge className="bg-emerald-500/15 text-emerald-300 border-emerald-500/40 px-3 py-1">
-            {toast}
-          </Badge>
-        )}
-      </div>
+      <PageHeader
+        title="Repositories"
+        description="Azure DevOps repositories, their CycloneDX and SPDX components, scan-to-scan dependency diffs and SBOM exports."
+        actions={
+          toast && (
+            <span role="status" className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-300">
+              {toast}
+            </span>
+          )
+        }
+      />
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-3">
@@ -361,7 +359,7 @@ export function RepositoriesPage() {
                                   ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
                                   : d.changeType === 'Removed'
                                     ? 'bg-red-500/15 text-red-300 border-red-500/40'
-                                    : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40'
+                                    : 'bg-indigo-500/15 text-indigo-300 border-indigo-500/40'
                               }
                             >
                               {d.changeType}

@@ -1,0 +1,385 @@
+export interface DevPersona {
+  key: string;
+  displayName: string;
+  email: string;
+  description: string;
+  roles: string[];
+  entraGroups: string[];
+}
+
+export interface AuthConfig {
+  samlConfigured: boolean;
+  devModeEnabled: boolean;
+  samlLoginUrl: string;
+  samlMetadataUrl: string;
+  devPersonas: DevPersona[];
+}
+
+export interface CurrentUser {
+  userId: string;
+  email: string;
+  displayName: string;
+  roles: string[];
+  teamIds: string[];
+  entraGroups: string[];
+}
+
+export interface TeamSlaSummary {
+  teamId: string;
+  teamName: string;
+  openFindings: number;
+  overdueFindings: number;
+  resolvedFindings: number;
+  slaCompliancePercent: number;
+}
+
+export interface EcosystemCount {
+  ecosystem: string;
+  componentCount: number;
+}
+
+export interface ScanJobSummary {
+  id: string;
+  repositoryId: string;
+  repositoryName: string;
+  triggerType: string;
+  triggeredBy: string;
+  status: string;
+  commitSha?: string | null;
+  attemptCount: number;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  errorMessage?: string | null;
+  createdAt: string;
+}
+
+export interface DashboardSummary {
+  totalRepositories: number;
+  scannedRepositories: number;
+  totalComponents: number;
+  openFindings: number;
+  kevFindings: number;
+  criticalFindings: number;
+  highFindings: number;
+  mediumFindings: number;
+  lowFindings: number;
+  pwnWatchHits: number;
+  cveNowHits: number;
+  overdueFindings: number;
+  openReports: number;
+  teamSlaCompliance: TeamSlaSummary[];
+  recentScans: ScanJobSummary[];
+  ecosystemBreakdown: EcosystemCount[];
+}
+
+export interface RepositoryListItem {
+  id: string;
+  orgId: string;
+  orgName: string;
+  projectName: string;
+  name: string;
+  defaultBranch: string;
+  remoteUrl: string;
+  tags: string[];
+  defaultTeamId?: string | null;
+  defaultTeamName?: string | null;
+  lastScannedCommitSha?: string | null;
+  lastScannedAt?: string | null;
+  lastScanStatus: string;
+  isEnabled: boolean;
+  componentCount: number;
+  ecosystems: string[];
+  openFindingsCount: number;
+  kevCount: number;
+  criticalCount: number;
+}
+
+export interface SbomSnapshotSummary {
+  id: string;
+  repositoryId: string;
+  commitSha: string;
+  branch: string;
+  scannerName: string;
+  componentCount: number;
+  ecosystems: string[];
+  createdAt: string;
+}
+
+export interface RepositoryDetail {
+  summary: RepositoryListItem;
+  latestSnapshot?: SbomSnapshotSummary | null;
+  recentSnapshots: SbomSnapshotSummary[];
+  recentJobs: ScanJobSummary[];
+}
+
+export interface SbomComponent {
+  id: string;
+  snapshotId: string;
+  purl: string;
+  name: string;
+  version: string;
+  ecosystem: string;
+  isDirect: boolean;
+  license: string;
+  manifestPath: string;
+}
+
+export interface SbomDiff {
+  id: string;
+  snapshotId: string;
+  previousSnapshotId?: string | null;
+  changeType: 'Added' | 'Removed' | 'Upgraded' | 'Downgraded';
+  purl: string;
+  name: string;
+  ecosystem: string;
+  previousVersion?: string | null;
+  newVersion?: string | null;
+}
+
+export interface LinkedTicket {
+  id: string;
+  connectorId: string;
+  provider: string;
+  externalId: string;
+  externalKey: string;
+  externalUrl: string;
+  externalStatus: string;
+  findingId?: string | null;
+  reportId?: string | null;
+  createdBy: string;
+  lastSyncedAt?: string | null;
+  createdAt: string;
+}
+
+export interface FindingListItem {
+  id: string;
+  repositoryId: string;
+  repositoryName: string;
+  projectName: string;
+  snapshotId: string;
+  cveId: string;
+  advisoryId: string;
+  title: string;
+  description: string;
+  packagePurl: string;
+  packageName: string;
+  packageVersion: string;
+  ecosystem: string;
+  fixedVersion: string;
+  isDirect: boolean;
+  severity: string;
+  cvssScore: number;
+  epssScore: number;
+  epssPercentile: number;
+  isKev: boolean;
+  kevDateAdded?: string | null;
+  kevDueDate?: string | null;
+  kevRansomwareUse: boolean;
+  pwnWatchActive: boolean;
+  pwnWatchUrl?: string | null;
+  cveNowActive: boolean;
+  cveNowUrl?: string | null;
+  priorityScore: number;
+  status: string;
+  assignedTeamId?: string | null;
+  assignedTeamName?: string | null;
+  assignedUserId?: string | null;
+  slaDueAt?: string | null;
+  isOverdue: boolean;
+  riskAcceptanceReason?: string | null;
+  riskApprovedBy?: string | null;
+  riskExpiresAt?: string | null;
+  tickets: LinkedTicket[];
+  firstSeenAt: string;
+  lastSeenAt: string;
+  updatedAt: string;
+}
+
+export interface PriorityBreakdown {
+  totalScore: number;
+  severityPoints: number;
+  kevPoints: number;
+  ransomwarePoints: number;
+  pwnWatchPoints: number;
+  cveNowPoints: number;
+  epssPoints: number;
+  directDependencyPoints: number;
+}
+
+export interface FindingComment {
+  id: string;
+  findingId?: string | null;
+  reportId?: string | null;
+  authorId?: string | null;
+  authorName: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface AuditLog {
+  id: number;
+  actorId?: string | null;
+  actorEmail: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  detailsJson: string;
+  createdAt: string;
+}
+
+export interface FindingDetail {
+  finding: FindingListItem;
+  comments: FindingComment[];
+  auditTrail: AuditLog[];
+  priorityBreakdown: PriorityBreakdown;
+}
+
+export interface SbomReportListItem {
+  id: string;
+  title: string;
+  repositoryId: string;
+  repositoryName: string;
+  projectName: string;
+  snapshotId: string;
+  assignedTeamId: string;
+  assignedTeamName: string;
+  assignedOwnerId?: string | null;
+  assignedBy: string;
+  status: string;
+  slaDueAt: string;
+  isOverdue: boolean;
+  notes: string;
+  totalFindings: number;
+  openFindings: number;
+  kevFindings: number;
+  criticalFindings: number;
+  tickets: LinkedTicket[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SbomReportDetail {
+  summary: SbomReportListItem;
+  findings: FindingListItem[];
+  comments: FindingComment[];
+  auditTrail: AuditLog[];
+}
+
+export interface TeamRecord {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  entraGroupId?: string | null;
+  defaultSlaKevDays: number;
+  defaultSlaCriticalDays: number;
+  defaultSlaHighDays: number;
+  defaultSlaMediumDays: number;
+  defaultSlaLowDays: number;
+}
+
+export interface UserRecord {
+  id: string;
+  entraOid: string;
+  email: string;
+  displayName: string;
+}
+
+export interface SamlSettings {
+  entityId: string;
+  acsUrl: string;
+  slsUrl: string;
+  idpEntityId: string;
+  idpSsoUrl: string;
+  idpSloUrl: string;
+  idpSigningCertPem: string;
+  hasSpSigningKey: boolean;
+  spSigningCertPem: string;
+  groupClaimUri: string;
+  graphTenantId: string;
+  graphClientId: string;
+  hasGraphClientSecret: boolean;
+  allowIdpInitiated: boolean;
+  updatedAt: string;
+}
+
+export interface GroupRoleMapping {
+  id: string;
+  entraGroupId: string;
+  groupDisplayName: string;
+  role: string;
+  teamId?: string | null;
+  createdAt: string;
+}
+
+export interface AzureDevOpsOrg {
+  id: string;
+  name: string;
+  organizationUrl: string;
+  authType: string;
+  hasSecret: boolean;
+  tenantId: string;
+  clientId: string;
+  includeProjectsFilter: string;
+  excludeProjectsFilter: string;
+  includeReposFilter: string;
+  excludeReposFilter: string;
+  tagFilter: string;
+  pollIntervalMinutes: number;
+  isEnabled: boolean;
+  lastPolledAt?: string | null;
+  lastError?: string | null;
+}
+
+export interface ThreatIntelFeed {
+  id: string;
+  providerKey: string;
+  displayName: string;
+  feedType: string;
+  endpointUrl: string;
+  hasApiKey: boolean;
+  syncIntervalMinutes: number;
+  isEnabled: boolean;
+  lastSyncedAt?: string | null;
+  lastRecordCount: number;
+  lastError?: string | null;
+  configJson: string;
+}
+
+export interface TicketingConnector {
+  id: string;
+  provider: string;
+  name: string;
+  baseUrl: string;
+  authType: string;
+  username: string;
+  hasSecret: boolean;
+  hasWebhookSecret: boolean;
+  configJson: string;
+  isEnabled: boolean;
+  lastSyncedAt?: string | null;
+}
+
+export interface AutoTicketRule {
+  id: string;
+  name: string;
+  connectorId: string;
+  triggerOnKev: boolean;
+  triggerOnPwnWatch: boolean;
+  minSeverity: string;
+  teamId?: string | null;
+  isEnabled: boolean;
+}
+
+export interface NotificationChannel {
+  id: string;
+  channelType: string;
+  name: string;
+  endpointOrHost: string;
+  hasSecret: boolean;
+  configJson: string;
+  notifyOnAssignment: boolean;
+  notifyOnKev: boolean;
+  notifyOnSlaBreach: boolean;
+  isEnabled: boolean;
+}

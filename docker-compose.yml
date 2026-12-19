@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sbom_tracker}
+      POSTGRES_USER: ${POSTGRES_USER:-sbom}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sbom_dev_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sbom} -d ${POSTGRES_DB:-sbom_tracker}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Development}
+      ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=${POSTGRES_DB:-sbom_tracker};Username=${POSTGRES_USER:-sbom};Password=${POSTGRES_PASSWORD:-sbom_dev_password}
+      App__PublicBaseUrl: ${PUBLIC_BASE_URL:-http://localhost:3000}
+      App__ApiBaseUrl: ${API_BASE_URL:-http://localhost:3000}
+      App__EnableDemoSeed: ${ENABLE_DEMO_SEED:-true}
+      Auth__EnableDevMode: ${ENABLE_DEV_MODE:-true}
+      Auth__RequireSecureCookie: ${REQUIRE_SECURE_COOKIE:-false}
+      SBOM_MASTER_KEY: ${SBOM_MASTER_KEY:-}
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/api/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3000:8080"
+
+volumes:
+  pgdata:

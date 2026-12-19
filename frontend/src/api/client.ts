@@ -1,0 +1,222 @@
+import type {
+  AuditLog,
+  AuthConfig,
+  AutoTicketRule,
+  AzureDevOpsOrg,
+  CurrentUser,
+  DashboardSummary,
+  FindingComment,
+  FindingDetail,
+  FindingListItem,
+  GroupRoleMapping,
+  LinkedTicket,
+  NotificationChannel,
+  RepositoryDetail,
+  RepositoryListItem,
+  SamlSettings,
+  SbomComponent,
+  SbomDiff,
+  SbomReportDetail,
+  SbomReportListItem,
+  TeamRecord,
+  ThreatIntelFeed,
+  TicketingConnector,
+  UserRecord,
+} from './types';
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(path, {
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  });
+
+  if (!resp.ok) {
+    let msg = `Request failed (${resp.status})`;
+    try {
+      const err = (await resp.json()) as { error?: string; details?: string };
+      if (err.error) msg = err.details ? `${err.error}: ${err.details}` : err.error;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(msg);
+  }
+
+  if (resp.status === 204) return undefined as T;
+  return (await resp.json()) as T;
+}
+
+function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+  }
+  const str = qs.toString();
+  return str ? `?${str}` : '';
+}
+
+export const api = {
+  // Auth
+  getAuthConfig: () => request<AuthConfig>('/api/auth/config'),
+  getMe: () => request<CurrentUser>('/api/auth/me'),
+  devLogin: (personaKey: string) =>
+    request<CurrentUser>('/api/auth/dev/login', {
+      method: 'POST',
+      body: JSON.stringify({ personaKey }),
+    }),
+  logout: () => request<{ status: string; message: string }>('/api/auth/logout', { method: 'POST' }),
+
+  // Dashboard & Inventory
+  getDashboard: () => request<DashboardSummary>('/api/dashboard'),
+  listRepositories: (params?: { search?: string; ecosystem?: string; teamId?: string }) =>
+    request<RepositoryListItem[]>(`/api/repositories${buildQuery(params ?? {})}`),
+  getRepository: (id: string) => request<RepositoryDetail>(`/api/repositories/${id}`),
+  triggerRepoScan: (id: string, force = true) =>
+    request<{ status: string; message: string; id?: string }>(`/api/repositories/${id}/scan`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+  listSnapshotComponents: (snapshotId: string, params?: { search?: string; ecosystem?: string; directOnly?: boolean }) =>
+    request<SbomComponent[]>(`/api/snapshots/${snapshotId}/components${buildQuery(params ?? {})}`),
+  listSnapshotDiffs: (snapshotId: string) => request<SbomDiff[]>(`/api/snapshots/${snapshotId}/diffs`),
+  snapshotExportUrl: (snapshotId: string, format: 'cyclonedx' | 'spdx' | 'csv' | 'html') =>
+    `/api/snapshots/${snapshotId}/export?format=${format}`,
+
+  // Findings & Triage
+  listFindings: (params?: {
+    search?: string;
+    severity?: string;
+    ecosystem?: string;
+    status?: string;
+    kevOnly?: boolean;
+    pwnWatchOnly?: boolean;
+    cveNowOnly?: boolean;
+    minEpss?: number;
+    teamId?: string;
+    repositoryId?: string;
+    hasTicket?: boolean;
+  }) => request<FindingListItem[]>(`/api/findings${buildQuery(params ?? {})}`),
+  getFinding: (id: string) => request<FindingDetail>(`/api/findings/${id}`),
+  updateFinding: (
+    id: string,
+    payload: {
+      status?: string;
+      assignedTeamId?: string | null;
+      assignedUserId?: string | null;
+      slaDueAt?: string | null;
+      riskAcceptanceReason?: string | null;
+      riskExpiresAt?: string | null;
+    }
+  ) =>
+    request<{ status: string; message: string }>(`/api/findings/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  bulkTriage: (payload: { findingIds: string[]; status: string; assignedTeamId?: string; note?: string }) =>
+    request<{ status: string; message: string }>('/api/findings/bulk-triage', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  addFindingComment: (id: string, body: string) =>
+    request<FindingComment>(`/api/findings/${id}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ body }),
+    }),
+
+  // Assigned Reports
+  listReports: (params?: { teamId?: string; status?: string }) =>
+    request<SbomReportListItem[]>(`/api/reports${buildQuery(params ?? {})}`),
+  getReport: (id: string) => request<SbomReportDetail>(`/api/reports/${id}`),
+  createReport: (payload: {
+    title: string;
+    repositoryId: string;
+    snapshotId?: string;
+    assignedTeamId: string;
+    assignedOwnerId?: string | null;
+    slaDueAt?: string | null;
+    notes: string;
+    findingIds?: string[];
+    minSeverity?: string;
+    onlyKev: boolean;
+    createTicket: boolean;
+    ticketConnectorId?: string | null;
+  }) =>
+    request<{ status: string; message: string; id?: string }>('/api/reports', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateReport: (id: string, payload: { status?: string; notes?: string }) =>
+    request<{ status: string; message: string }>(`/api/reports/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  addReportComment: (id: string, body: string) =>
+    request<FindingComment>(`/api/reports/${id}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ body }),
+    }),
+  reportExportUrl: (reportId: string, format: 'cyclonedx' | 'spdx' | 'csv' | 'html') =>
+    `/api/reports/${reportId}/export?format=${format}`,
+
+  // Tickets
+  listActiveTicketingConnectors: () => request<TicketingConnector[]>('/api/ticketing-connectors'),
+  createTicket: (payload: {
+    connectorId: string;
+    findingId?: string;
+    reportId?: string;
+    summaryOverride?: string;
+    descriptionOverride?: string;
+  }) =>
+    request<LinkedTicket>('/api/tickets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Reference & Admin
+  listTeams: () => request<TeamRecord[]>('/api/teams'),
+  listUsers: () => request<UserRecord[]>('/api/users'),
+  createTeam: (payload: Partial<TeamRecord> & { name: string }) =>
+    request<TeamRecord>('/api/admin/teams', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteTeam: (id: string) => request('/api/admin/teams/' + id, { method: 'DELETE' }),
+
+  getSamlSettings: () => request<SamlSettings>('/api/admin/saml'),
+  saveSamlSettings: (payload: Record<string, unknown>) =>
+    request<SamlSettings>('/api/admin/saml', { method: 'PUT', body: JSON.stringify(payload) }),
+  listGroupMappings: () => request<GroupRoleMapping[]>('/api/admin/group-mappings'),
+  createGroupMapping: (payload: { entraGroupId: string; groupDisplayName: string; role: string; teamId?: string | null }) =>
+    request<GroupRoleMapping>('/api/admin/group-mappings', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteGroupMapping: (id: string) => request('/api/admin/group-mappings/' + id, { method: 'DELETE' }),
+
+  listAzDoOrgs: () => request<AzureDevOpsOrg[]>('/api/admin/azdo-orgs'),
+  createAzDoOrg: (payload: Record<string, unknown>) =>
+    request<AzureDevOpsOrg>('/api/admin/azdo-orgs', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteAzDoOrg: (id: string) => request('/api/admin/azdo-orgs/' + id, { method: 'DELETE' }),
+  pollAzDoOrg: (id: string, force = false) =>
+    request<{ status: string; message: string }>(`/api/admin/azdo-orgs/${id}/poll?force=${force}`, { method: 'POST' }),
+
+  listThreatFeeds: () => request<ThreatIntelFeed[]>('/api/admin/threat-feeds'),
+  upsertThreatFeed: (payload: Record<string, unknown>) =>
+    request<ThreatIntelFeed>('/api/admin/threat-feeds', { method: 'POST', body: JSON.stringify(payload) }),
+  syncThreatFeed: (providerKey: string) =>
+    request<{ status: string; message: string }>(`/api/admin/threat-feeds/${providerKey}/sync`, { method: 'POST' }),
+
+  listAdminConnectors: () => request<TicketingConnector[]>('/api/admin/ticketing-connectors'),
+  createTicketingConnector: (payload: Record<string, unknown>) =>
+    request<TicketingConnector>('/api/admin/ticketing-connectors', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteTicketingConnector: (id: string) => request('/api/admin/ticketing-connectors/' + id, { method: 'DELETE' }),
+
+  listAutoTicketRules: () => request<AutoTicketRule[]>('/api/admin/auto-ticket-rules'),
+  createAutoTicketRule: (payload: Record<string, unknown>) =>
+    request<AutoTicketRule>('/api/admin/auto-ticket-rules', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteAutoTicketRule: (id: string) => request('/api/admin/auto-ticket-rules/' + id, { method: 'DELETE' }),
+
+  listNotificationChannels: () => request<NotificationChannel[]>('/api/admin/notification-channels'),
+  createNotificationChannel: (payload: Record<string, unknown>) =>
+    request<NotificationChannel>('/api/admin/notification-channels', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteNotificationChannel: (id: string) => request('/api/admin/notification-channels/' + id, { method: 'DELETE' }),
+
+  listAuditLogs: () => request<AuditLog[]>('/api/admin/audit-logs'),
+};

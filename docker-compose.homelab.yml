@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-muster}
+      POSTGRES_USER: ${POSTGRES_USER:-muster}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - muster_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-muster} -d ${POSTGRES_DB:-muster}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=${POSTGRES_DB:-muster};Username=${POSTGRES_USER:-muster};Password=${POSTGRES_PASSWORD}
+      App__PublicBaseUrl: ${PUBLIC_BASE_URL:-http://localhost:3470}
+      App__ApiBaseUrl: ${API_BASE_URL:-http://localhost:3470}
+      App__EnableDemoSeed: ${ENABLE_DEMO_SEED:-false}
+      Auth__EnableDevMode: ${ENABLE_DEV_MODE:-false}
+      Auth__RequireSecureCookie: ${REQUIRE_SECURE_COOKIE:-true}
+      SBOM_MASTER_KEY: ${SBOM_MASTER_KEY}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/api/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3470:8080"
+
+volumes:
+  muster_pgdata:

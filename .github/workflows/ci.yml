@@ -1,0 +1,57 @@
+name: CI — Build, Tests & Native AOT Publish
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    name: .NET 11 Tests & Native AOT Publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Native AOT build tools
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Restore & Run Unit/Integration Tests
+        run: dotnet test backend/SbomTracker.slnx -c Release --verbosity normal
+
+      - name: Verify Native AOT Publish (zero trim/AOT warnings)
+        run: |
+          dotnet publish backend/src/SbomTracker.Api/SbomTracker.Api.csproj \
+            -c Release \
+            -o backend/publish-aot \
+            /p:TreatWarningsAsErrors=true
+          ls -lh backend/publish-aot/SbomTracker.Api
+
+  frontend:
+    name: React TypeScript Tests & Vite Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run Vitest Suite
+        run: npm test
+
+      - name: Type-Check & Build Production Bundle
+        run: npm run build

@@ -1,0 +1,16 @@
+# .NET
+bin/
+obj/
+publish-aot/
+*.user
+*.suo
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Local secrets & OS files
+.env
+.DS_Store

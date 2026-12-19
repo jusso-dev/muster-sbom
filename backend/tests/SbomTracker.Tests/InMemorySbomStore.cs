@@ -1,0 +1,224 @@
+using System.Collections.Concurrent;
+using SbomTracker.Api.Database.Repositories;
+using SbomTracker.Api.Models;
+
+namespace SbomTracker.Tests;
+
+public sealed class InMemorySbomStore : ISbomStore
+{
+    private readonly ConcurrentDictionary<Guid, UserRecord> _users = new();
+    private readonly ConcurrentDictionary<string, UserSessionRecord> _sessions = new();
+    private SamlSettingsRecord _saml = new(
+        "https://sbom-tracker.local/saml/metadata",
+        "https://sbom-tracker.local/api/auth/saml/acs",
+        "https://sbom-tracker.local/api/auth/saml/sls",
+        "", "", "", "", "", "",
+        "http://schemas.microsoft.com/ws/2008/06/identity/claims/groups",
+        "", "", "", true, DateTimeOffset.UtcNow);
+    private readonly ConcurrentDictionary<string, (string? Relay, DateTimeOffset Exp)> _authnReqs = new();
+    private readonly ConcurrentDictionary<Guid, EntraGroupRoleMappingRecord> _mappings = new();
+    private readonly ConcurrentDictionary<Guid, TeamRecord> _teams = new();
+    private readonly ConcurrentDictionary<Guid, AzureDevOpsOrgRecord> _orgs = new();
+    private readonly ConcurrentDictionary<Guid, RepositoryRecord> _repos = new();
+    private readonly ConcurrentDictionary<Guid, ScanJobRecord> _jobs = new();
+    private readonly ConcurrentBag<ScanJobLogRecord> _jobLogs = [];
+    private readonly ConcurrentDictionary<Guid, SbomSnapshotRecord> _snapshots = new();
+    private readonly ConcurrentDictionary<Guid, List<SbomComponentRecord>> _components = new();
+    private readonly ConcurrentDictionary<Guid, List<SbomDiffRecord>> _diffs = new();
+    private readonly ConcurrentDictionary<string, ThreatIntelFeedRecord> _feeds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ThreatIntelEntryRecord> _intel = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<Guid, VulnerabilityFindingRecord> _findings = new();
+    private readonly ConcurrentDictionary<Guid, SbomReportRecord> _reports = new();
+    private readonly ConcurrentDictionary<Guid, List<Guid>> _reportFindings = new();
+    private readonly ConcurrentBag<FindingCommentRecord> _comments = [];
+    private readonly ConcurrentBag<AuditLogRecord> _audits = [];
+    private readonly ConcurrentDictionary<Guid, TicketingConnectorRecord> _connectors = new();
+    private readonly ConcurrentDictionary<Guid, LinkedTicketRecord> _tickets = new();
+    private readonly ConcurrentDictionary<Guid, AutoTicketRuleRecord> _autoRules = new();
+    private readonly ConcurrentDictionary<Guid, NotificationChannelRecord> _channels = new();
+    private long _seq;
+
+    public InMemorySbomStore()
+    {
+        var now = DateTimeOffset.UtcNow;
+        _feeds["cisa-kev"] = new ThreatIntelFeedRecord(Guid.NewGuid(), "cisa-kev", "CISA KEV", "CisaKev", "https://example.invalid/kev.json", "", 120, true, null, 0, null, "{}", now);
+        _feeds["pwn-watch"] = new ThreatIntelFeedRecord(Guid.NewGuid(), "pwn-watch", "pwn.watch", "PwnWatch", "https://example.invalid/pwn.json", "", 60, true, null, 0, null, "{}", now);
+    }
+
+    public Task<UserRecord> UpsertUserAsync(string entraOid, string email, string displayName, CancellationToken ct = default)
+    {
+        var existing = _users.Values.FirstOrDefault(u => u.EntraOid == entraOid);
+        var rec = existing is not null
+            ? existing with { Email = email, DisplayName = displayName, LastLoginAt = DateTimeOffset.UtcNow }
+            : new UserRecord(Guid.NewGuid(), entraOid, email, displayName, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+        _users[rec.Id] = rec;
+        return Task.FromResult(rec);
+    }
+
+    public Task<UserRecord?> GetUserByIdAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_users.GetValueOrDefault(id));
+    public Task<IReadOnlyList<UserRecord>> ListUsersAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<UserRecord>>(_users.Values.ToList());
+    public Task<UserSessionRecord> CreateSessionAsync(UserSessionRecord session, CancellationToken ct = default) { _sessions[session.TokenHash] = session; return Task.FromResult(session); }
+    public Task<(UserSessionRecord Session, UserRecord User)?> GetSessionByTokenHashAsync(string tokenHash, CancellationToken ct = default)
+    {
+        if (_sessions.TryGetValue(tokenHash, out var s) && s.ExpiresAt > DateTimeOffset.UtcNow && _users.TryGetValue(s.UserId, out var u))
+            return Task.FromResult<(UserSessionRecord, UserRecord)?>((s, u));
+        return Task.FromResult<(UserSessionRecord, UserRecord)?>(null);
+    }
+    public Task DeleteSessionByTokenHashAsync(string tokenHash, CancellationToken ct = default) { _sessions.TryRemove(tokenHash, out _); return Task.CompletedTask; }
+    public Task PurgeExpiredSessionsAsync(CancellationToken ct = default) => Task.CompletedTask;
+
+    public Task<SamlSettingsRecord> GetSamlSettingsAsync(CancellationToken ct = default) => Task.FromResult(_saml);
+    public Task<SamlSettingsRecord> SaveSamlSettingsAsync(SamlSettingsRecord settings, CancellationToken ct = default) { _saml = settings; return Task.FromResult(settings); }
+    public Task StoreSamlAuthnRequestAsync(string requestId, string? relayState, DateTimeOffset expiresAt, CancellationToken ct = default) { _authnReqs[requestId] = (relayState, expiresAt); return Task.CompletedTask; }
+    public Task<(bool Found, string? RelayState)> ConsumeSamlAuthnRequestAsync(string requestId, CancellationToken ct = default)
+    {
+        if (_authnReqs.TryRemove(requestId, out var item) && item.Exp > DateTimeOffset.UtcNow)
+            return Task.FromResult((true, item.Relay));
+        return Task.FromResult((false, (string?)null));
+    }
+
+    public Task<IReadOnlyList<EntraGroupRoleMappingRecord>> ListGroupMappingsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<EntraGroupRoleMappingRecord>>(_mappings.Values.ToList());
+    public Task<EntraGroupRoleMappingRecord> CreateGroupMappingAsync(string entraGroupId, string displayName, string role, Guid? teamId, CancellationToken ct = default)
+    {
+        var r = new EntraGroupRoleMappingRecord(Guid.NewGuid(), entraGroupId, displayName, role, teamId, DateTimeOffset.UtcNow);
+        _mappings[r.Id] = r;
+        return Task.FromResult(r);
+    }
+    public Task DeleteGroupMappingAsync(Guid id, CancellationToken ct = default) { _mappings.TryRemove(id, out _); return Task.CompletedTask; }
+
+    public Task<IReadOnlyList<TeamRecord>> ListTeamsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<TeamRecord>>(_teams.Values.ToList());
+    public Task<TeamRecord?> GetTeamByIdAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_teams.GetValueOrDefault(id));
+    public Task<TeamRecord> UpsertTeamAsync(TeamRecord team, CancellationToken ct = default) { _teams[team.Id] = team; return Task.FromResult(team); }
+    public Task DeleteTeamAsync(Guid id, CancellationToken ct = default) { _teams.TryRemove(id, out _); return Task.CompletedTask; }
+
+    public Task<IReadOnlyList<AzureDevOpsOrgRecord>> ListAzureDevOpsOrgsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<AzureDevOpsOrgRecord>>(_orgs.Values.ToList());
+    public Task<AzureDevOpsOrgRecord?> GetAzureDevOpsOrgAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_orgs.GetValueOrDefault(id));
+    public Task<AzureDevOpsOrgRecord> UpsertAzureDevOpsOrgAsync(AzureDevOpsOrgRecord org, CancellationToken ct = default) { _orgs[org.Id] = org; return Task.FromResult(org); }
+    public Task UpdateOrgPollStatusAsync(Guid orgId, DateTimeOffset polledAt, string? lastError, CancellationToken ct = default)
+    {
+        if (_orgs.TryGetValue(orgId, out var o)) _orgs[orgId] = o with { LastPolledAt = polledAt, LastError = lastError };
+        return Task.CompletedTask;
+    }
+    public Task DeleteAzureDevOpsOrgAsync(Guid id, CancellationToken ct = default) { _orgs.TryRemove(id, out _); return Task.CompletedTask; }
+
+    public Task<IReadOnlyList<RepositoryRecord>> ListRepositoriesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<RepositoryRecord>>(_repos.Values.ToList());
+    public Task<RepositoryRecord?> GetRepositoryByIdAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_repos.GetValueOrDefault(id));
+    public Task<RepositoryRecord> UpsertRepositoryAsync(RepositoryRecord repo, CancellationToken ct = default) { _repos[repo.Id] = repo; return Task.FromResult(repo); }
+    public Task UpdateRepositoryScanStateAsync(Guid repoId, string? commitSha, DateTimeOffset scannedAt, string status, CancellationToken ct = default)
+    {
+        if (_repos.TryGetValue(repoId, out var r)) _repos[repoId] = r with { LastScannedCommitSha = commitSha ?? r.LastScannedCommitSha, LastScannedAt = scannedAt, LastScanStatus = status };
+        return Task.CompletedTask;
+    }
+    public Task UpdateRepositorySettingsAsync(Guid repoId, Guid? defaultTeamId, bool? isEnabled, CancellationToken ct = default)
+    {
+        if (_repos.TryGetValue(repoId, out var r)) _repos[repoId] = r with { DefaultTeamId = defaultTeamId ?? r.DefaultTeamId, IsEnabled = isEnabled ?? r.IsEnabled };
+        return Task.CompletedTask;
+    }
+
+    public Task<ScanJobRecord> CreateScanJobAsync(ScanJobRecord job, CancellationToken ct = default) { _jobs[job.Id] = job; return Task.FromResult(job); }
+    public Task<ScanJobRecord?> GetScanJobAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_jobs.GetValueOrDefault(id));
+    public Task<IReadOnlyList<ScanJobRecord>> ListScanJobsAsync(Guid? repositoryId = null, int limit = 50, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ScanJobRecord>>(_jobs.Values.Where(j => !repositoryId.HasValue || j.RepositoryId == repositoryId).OrderByDescending(j => j.CreatedAt).Take(limit).ToList());
+    public Task UpdateScanJobAsync(ScanJobRecord job, CancellationToken ct = default) { _jobs[job.Id] = job; return Task.CompletedTask; }
+    public Task AppendScanJobLogAsync(Guid jobId, string level, string message, CancellationToken ct = default) { _jobLogs.Add(new ScanJobLogRecord(Interlocked.Increment(ref _seq), jobId, level, message, DateTimeOffset.UtcNow)); return Task.CompletedTask; }
+    public Task<IReadOnlyList<ScanJobLogRecord>> ListScanJobLogsAsync(Guid jobId, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<ScanJobLogRecord>>(_jobLogs.Where(l => l.ScanJobId == jobId).OrderBy(l => l.Id).ToList());
+
+    public Task<SbomSnapshotRecord> CreateSnapshotAsync(SbomSnapshotRecord snapshot, IReadOnlyList<SbomComponentRecord> components, IReadOnlyList<SbomDiffRecord> diffs, CancellationToken ct = default)
+    {
+        _snapshots[snapshot.Id] = snapshot;
+        _components[snapshot.Id] = components.ToList();
+        _diffs[snapshot.Id] = diffs.ToList();
+        return Task.FromResult(snapshot);
+    }
+    public Task<SbomSnapshotRecord?> GetSnapshotByIdAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_snapshots.GetValueOrDefault(id));
+    public Task<SbomSnapshotRecord?> GetLatestSnapshotForRepoAsync(Guid repoId, CancellationToken ct = default) =>
+        Task.FromResult(_snapshots.Values.Where(s => s.RepositoryId == repoId).OrderByDescending(s => s.CreatedAt).FirstOrDefault());
+    public Task<IReadOnlyList<SbomSnapshotRecord>> ListSnapshotsForRepoAsync(Guid repoId, int limit = 20, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<SbomSnapshotRecord>>(_snapshots.Values.Where(s => s.RepositoryId == repoId).OrderByDescending(s => s.CreatedAt).Take(limit).ToList());
+    public Task<IReadOnlyList<SbomComponentRecord>> ListComponentsForSnapshotAsync(Guid snapshotId, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<SbomComponentRecord>>(_components.GetValueOrDefault(snapshotId) ?? []);
+    public Task<IReadOnlyList<SbomDiffRecord>> ListDiffsForSnapshotAsync(Guid snapshotId, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<SbomDiffRecord>>(_diffs.GetValueOrDefault(snapshotId) ?? []);
+
+    public Task<IReadOnlyList<ThreatIntelFeedRecord>> ListThreatIntelFeedsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<ThreatIntelFeedRecord>>(_feeds.Values.ToList());
+    public Task<ThreatIntelFeedRecord?> GetThreatIntelFeedByKeyAsync(string providerKey, CancellationToken ct = default) => Task.FromResult(_feeds.GetValueOrDefault(providerKey));
+    public Task<ThreatIntelFeedRecord> UpsertThreatIntelFeedAsync(ThreatIntelFeedRecord feed, CancellationToken ct = default) { _feeds[feed.ProviderKey] = feed; return Task.FromResult(feed); }
+    public Task UpdateFeedSyncStatusAsync(Guid feedId, DateTimeOffset syncedAt, int recordCount, string? error, CancellationToken ct = default)
+    {
+        var f = _feeds.Values.FirstOrDefault(x => x.Id == feedId);
+        if (f is not null) _feeds[f.ProviderKey] = f with { LastSyncedAt = syncedAt, LastRecordCount = recordCount, LastError = error };
+        return Task.CompletedTask;
+    }
+    public Task UpsertThreatIntelEntriesAsync(IReadOnlyList<ThreatIntelEntryRecord> entries, CancellationToken ct = default)
+    {
+        foreach (var e in entries) _intel[$"{e.CveId}::{e.Source}"] = e;
+        return Task.CompletedTask;
+    }
+    public Task<IReadOnlyList<ThreatIntelEntryRecord>> GetThreatIntelByCvesAsync(IReadOnlyList<string> cveIds, CancellationToken ct = default)
+    {
+        var set = new HashSet<string>(cveIds, StringComparer.OrdinalIgnoreCase);
+        return Task.FromResult<IReadOnlyList<ThreatIntelEntryRecord>>(_intel.Values.Where(e => set.Contains(e.CveId)).ToList());
+    }
+    public Task<IReadOnlyList<ThreatIntelEntryRecord>> ListAllThreatIntelEntriesAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ThreatIntelEntryRecord>>(_intel.Values.ToList());
+
+    public Task<IReadOnlyList<VulnerabilityFindingRecord>> ListFindingsAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<VulnerabilityFindingRecord>>(_findings.Values.OrderByDescending(f => f.PriorityScore).ToList());
+    public Task<VulnerabilityFindingRecord?> GetFindingByIdAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_findings.GetValueOrDefault(id));
+    public Task<VulnerabilityFindingRecord> UpsertFindingAsync(VulnerabilityFindingRecord finding, CancellationToken ct = default)
+    {
+        var existing = _findings.Values.FirstOrDefault(f => f.RepositoryId == finding.RepositoryId && f.CveId == finding.CveId && f.PackagePurl == finding.PackagePurl);
+        var toStore = existing is not null ? finding with { Id = existing.Id } : finding;
+        _findings[toStore.Id] = toStore;
+        return Task.FromResult(toStore);
+    }
+    public Task UpdateFindingAsync(VulnerabilityFindingRecord finding, CancellationToken ct = default) { _findings[finding.Id] = finding; return Task.CompletedTask; }
+
+    public Task<IReadOnlyList<SbomReportRecord>> ListReportsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<SbomReportRecord>>(_reports.Values.ToList());
+    public Task<SbomReportRecord?> GetReportByIdAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_reports.GetValueOrDefault(id));
+    public Task<SbomReportRecord> CreateReportAsync(SbomReportRecord report, IReadOnlyList<Guid> findingIds, CancellationToken ct = default)
+    {
+        _reports[report.Id] = report;
+        _reportFindings[report.Id] = findingIds.ToList();
+        return Task.FromResult(report);
+    }
+    public Task UpdateReportAsync(SbomReportRecord report, CancellationToken ct = default) { _reports[report.Id] = report; return Task.CompletedTask; }
+    public Task<IReadOnlyList<Guid>> ListReportFindingIdsAsync(Guid reportId, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<Guid>>(_reportFindings.GetValueOrDefault(reportId) ?? []);
+
+    public Task<FindingCommentRecord> AddCommentAsync(FindingCommentRecord comment, CancellationToken ct = default) { _comments.Add(comment); return Task.FromResult(comment); }
+    public Task<IReadOnlyList<FindingCommentRecord>> ListCommentsAsync(Guid? findingId, Guid? reportId, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<FindingCommentRecord>>(_comments.Where(c => (findingId.HasValue && c.FindingId == findingId) || (reportId.HasValue && c.ReportId == reportId)).ToList());
+
+    public Task AddAuditLogAsync(Guid? actorId, string actorEmail, string action, string entityType, string entityId, string detailsJson, CancellationToken ct = default)
+    {
+        _audits.Add(new AuditLogRecord(Interlocked.Increment(ref _seq), actorId, actorEmail, action, entityType, entityId, detailsJson, DateTimeOffset.UtcNow));
+        return Task.CompletedTask;
+    }
+    public Task<IReadOnlyList<AuditLogRecord>> ListAuditLogsAsync(string? entityType = null, string? entityId = null, int limit = 100, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<AuditLogRecord>>(_audits.Where(a => entityType is null || (a.EntityType == entityType && a.EntityId == entityId)).OrderByDescending(a => a.CreatedAt).Take(limit).ToList());
+
+    public Task<IReadOnlyList<TicketingConnectorRecord>> ListTicketingConnectorsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<TicketingConnectorRecord>>(_connectors.Values.ToList());
+    public Task<TicketingConnectorRecord?> GetTicketingConnectorAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_connectors.GetValueOrDefault(id));
+    public Task<TicketingConnectorRecord> UpsertTicketingConnectorAsync(TicketingConnectorRecord connector, CancellationToken ct = default) { _connectors[connector.Id] = connector; return Task.FromResult(connector); }
+    public Task DeleteTicketingConnectorAsync(Guid id, CancellationToken ct = default) { _connectors.TryRemove(id, out _); return Task.CompletedTask; }
+
+    public Task<IReadOnlyList<LinkedTicketRecord>> ListLinkedTicketsAsync(Guid? findingId = null, Guid? reportId = null, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<LinkedTicketRecord>>(_tickets.Values.Where(t => (!findingId.HasValue || t.FindingId == findingId) && (!reportId.HasValue || t.ReportId == reportId)).ToList());
+    public Task<LinkedTicketRecord?> FindLinkedTicketByExternalIdAsync(Guid connectorId, string externalId, CancellationToken ct = default) =>
+        Task.FromResult(_tickets.Values.FirstOrDefault(t => t.ConnectorId == connectorId && (t.ExternalId == externalId || t.ExternalKey == externalId)));
+    public Task<LinkedTicketRecord> CreateLinkedTicketAsync(LinkedTicketRecord ticket, CancellationToken ct = default) { _tickets[ticket.Id] = ticket; return Task.FromResult(ticket); }
+    public Task UpdateLinkedTicketStatusAsync(Guid ticketId, string externalStatus, DateTimeOffset syncedAt, CancellationToken ct = default)
+    {
+        if (_tickets.TryGetValue(ticketId, out var t)) _tickets[ticketId] = t with { ExternalStatus = externalStatus, LastSyncedAt = syncedAt };
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<AutoTicketRuleRecord>> ListAutoTicketRulesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<AutoTicketRuleRecord>>(_autoRules.Values.ToList());
+    public Task<AutoTicketRuleRecord> CreateAutoTicketRuleAsync(AutoTicketRuleRecord rule, CancellationToken ct = default) { _autoRules[rule.Id] = rule; return Task.FromResult(rule); }
+    public Task DeleteAutoTicketRuleAsync(Guid id, CancellationToken ct = default) { _autoRules.TryRemove(id, out _); return Task.CompletedTask; }
+
+    public Task<IReadOnlyList<NotificationChannelRecord>> ListNotificationChannelsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<NotificationChannelRecord>>(_channels.Values.ToList());
+    public Task<NotificationChannelRecord> UpsertNotificationChannelAsync(NotificationChannelRecord channel, CancellationToken ct = default) { _channels[channel.Id] = channel; return Task.FromResult(channel); }
+    public Task DeleteNotificationChannelAsync(Guid id, CancellationToken ct = default) { _channels.TryRemove(id, out _); return Task.CompletedTask; }
+}

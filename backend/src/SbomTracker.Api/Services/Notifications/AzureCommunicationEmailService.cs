@@ -180,37 +180,79 @@ public static class EmailTemplateRenderer
         };
 
         var logoBlock = !string.IsNullOrWhiteSpace(template.LogoUrl)
-            ? $"<img src=\"{WebUtility.HtmlEncode(template.LogoUrl)}\" alt=\"Logo\" width=\"36\" height=\"36\" style=\"border-radius:8px;vertical-align:middle;margin-right:10px;\" />"
+            ? $"<img src=\"{WebUtility.HtmlEncode(template.LogoUrl)}\" alt=\"Logo\" width=\"32\" height=\"32\" style=\"display:inline-block;border:0;border-radius:6px;vertical-align:middle;margin-right:10px;\" />"
             : "";
 
-        var fullHtml = $"""
+        var fullHtml = $$"""
             <!DOCTYPE html>
-            <html lang="en">
-            <head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /></head>
-            <body style="margin:0;padding:24px;background-color:{bg};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#E2E8F0;">
-              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:660px;margin:0 auto;background:#111827;border:1px solid #1E293B;border-radius:14px;overflow:hidden;">
+            <html lang="en" xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+              <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+              <meta name="x-apple-disable-message-reformatting" />
+              <meta name="format-detection" content="telephone=no,address=no,email=no,date=no,url=no" />
+              <title>{{WebUtility.HtmlEncode(subject)}}</title>
+              <style type="text/css">
+                html, body { margin:0 !important; padding:0 !important; width:100% !important; background-color:{{bg}}; -webkit-text-size-adjust:100%; -ms-text-size-adjust:100%; }
+                table, td { border-collapse:collapse; mso-table-lspace:0pt; mso-table-rspace:0pt; }
+                img { border:0; outline:none; text-decoration:none; -ms-interpolation-mode:bicubic; max-width:100%; }
+                a { color:{{accent}}; }
+                p { margin:0 0 12px 0; }
+                ul { margin:0 0 14px 0; padding-left:20px; }
+                li { margin:0 0 6px 0; }
+                code { font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; font-size:12px; background-color:#1E293B; color:#F8FAFC; padding:1px 5px; border-radius:4px; word-break:break-all; }
+                .wrap-text { word-break:break-word !important; overflow-wrap:anywhere !important; }
+                @media only screen and (max-width: 600px) {
+                  .outer-pad { padding:10px 6px !important; }
+                  .card-pad { padding:16px 14px !important; }
+                  .header-pad { padding:16px 14px !important; }
+                  .footer-pad { padding:14px 14px !important; }
+                  .stack-col { display:block !important; width:100% !important; text-align:left !important; padding-top:8px !important; }
+                  .h1-title { font-size:17px !important; line-height:1.3 !important; }
+                  .btn-link { display:block !important; text-align:center !important; width:100% !important; box-sizing:border-box !important; }
+                }
+              </style>
+            </head>
+            <body width="100%" bgcolor="{{bg}}" style="margin:0;padding:0;width:100%;background-color:{{bg}};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#E2E8F0;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="{{bg}}" style="width:100%;background-color:{{bg}};margin:0;padding:0;">
                 <tr>
-                  <td style="height:5px;background:linear-gradient(90deg,{primary},{accent});"></td>
-                </tr>
-                <tr>
-                  <td style="padding:22px 28px;border-bottom:1px solid #1E293B;">
-                    <div style="display:flex;align-items:center;justify-content:space-between;">
-                      <div>
-                        {logoBlock}
-                        <span style="font-size:18px;font-weight:700;color:#FFFFFF;vertical-align:middle;">{headerTitle}</span>
-                      </div>
-                      <span style="display:inline-block;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;background:{toneColor};color:#FFFFFF;text-transform:uppercase;letter-spacing:0.04em;">{WebUtility.HtmlEncode(template.Tone)}</span>
-                    </div>
-                  </td>
-                </tr>
-                <tr>
-                  <td style="padding:24px 28px;font-size:14px;line-height:1.6;color:#CBD5E1;">
-                    {innerHtml}
-                  </td>
-                </tr>
-                <tr>
-                  <td style="padding:16px 28px;background:#0B1120;border-top:1px solid #1E293B;font-size:11px;color:#64748B;">
-                    {footerText}
+                  <td align="center" class="outer-pad" style="padding:20px 12px;">
+                    <!--[if mso]>
+                    <table role="presentation" width="600" cellspacing="0" cellpadding="0" border="0" align="center"><tr><td>
+                    <![endif]-->
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#111827" style="max-width:600px;width:100%;margin:0 auto;table-layout:fixed;background-color:#111827;border:1px solid #1E293B;border-radius:12px;overflow:hidden;">
+                      <tr>
+                        <td height="5" bgcolor="{{primary}}" style="height:5px;line-height:5px;font-size:1px;background-color:{{primary}};background:linear-gradient(90deg,{{primary}},{{accent}});">&nbsp;</td>
+                      </tr>
+                      <tr>
+                        <td class="header-pad" bgcolor="#111827" style="padding:20px 24px;border-bottom:1px solid #1E293B;">
+                          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;">
+                            <tr>
+                              <td valign="middle" class="wrap-text" style="text-align:left;">
+                                {{logoBlock}}<span class="h1-title" style="font-size:18px;font-weight:700;line-height:1.3;color:#FFFFFF;vertical-align:middle;">{{headerTitle}}</span>
+                              </td>
+                              <td valign="middle" align="right" width="96" class="stack-col" style="text-align:right;white-space:nowrap;">
+                                <span style="display:inline-block;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;line-height:1;background-color:{{toneColor}};color:#FFFFFF;text-transform:uppercase;letter-spacing:0.04em;">{{WebUtility.HtmlEncode(template.Tone)}}</span>
+                              </td>
+                            </tr>
+                          </table>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td class="card-pad wrap-text" bgcolor="#111827" style="padding:22px 24px;font-size:14px;line-height:1.6;color:#CBD5E1;">
+                          {{innerHtml}}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td class="footer-pad wrap-text" bgcolor="#0B1120" style="padding:14px 24px;background-color:#0B1120;border-top:1px solid #1E293B;font-size:11px;line-height:1.5;color:#64748B;">
+                          {{footerText}}
+                        </td>
+                      </tr>
+                    </table>
+                    <!--[if mso]>
+                    </td></tr></table>
+                    <![endif]-->
                   </td>
                 </tr>
               </table>
@@ -233,39 +275,68 @@ public static class EmailTemplateRenderer
     private static string BuildFindingsTableHtml(IReadOnlyList<VulnerabilityFindingRecord> findings)
     {
         if (findings.Count == 0) return string.Empty;
+        var ordered = findings.OrderByDescending(x => x.PriorityScore).Take(10).ToList();
         var sb = new StringBuilder();
         sb.Append("""
-            <table width="100%" cellspacing="0" cellpadding="8" style="border-collapse:collapse;margin-top:14px;font-size:12px;border:1px solid #1E293B;">
-              <thead>
-                <tr style="background:#0F172A;color:#94A3B8;text-align:left;">
-                  <th style="border-bottom:1px solid #1E293B;">Priority</th>
-                  <th style="border-bottom:1px solid #1E293B;">CVE</th>
-                  <th style="border-bottom:1px solid #1E293B;">Severity / KEV</th>
-                  <th style="border-bottom:1px solid #1E293B;">Package</th>
-                  <th style="border-bottom:1px solid #1E293B;">Fix</th>
-                  <th style="border-bottom:1px solid #1E293B;">First Reported</th>
-                  <th style="border-bottom:1px solid #1E293B;">Last Reported</th>
-                </tr>
-              </thead>
-              <tbody>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;margin-top:14px;table-layout:fixed;">
+              <tr>
+                <td style="padding-bottom:8px;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:#94A3B8;">
+                  Top Prioritised Findings
+                </td>
+              </tr>
             """);
 
-        foreach (var f in findings.OrderByDescending(x => x.PriorityScore).Take(10))
+        foreach (var f in ordered)
         {
+            var sevBg = f.Severity switch
+            {
+                SeverityLevels.Critical => "#991B1B",
+                SeverityLevels.High => "#B45309",
+                SeverityLevels.Medium => "#1D4ED8",
+                _ => "#334155"
+            };
             var kevBadge = f.IsKev
-                ? " <span style=\"background:#991B1B;color:#fff;padding:1px 5px;border-radius:4px;font-size:10px;font-weight:700;\">KEV</span>"
+                ? "&nbsp;<span style=\"display:inline-block;background-color:#DC2626;color:#FFFFFF;padding:2px 6px;border-radius:4px;font-size:10px;font-weight:700;line-height:1.2;\">CISA KEV</span>"
                 : "";
-            sb.Append("<tr style=\"border-bottom:1px solid #1E293B;color:#E2E8F0;\">")
-              .Append($"<td><strong>P{f.PriorityScore}</strong></td>")
-              .Append($"<td><code>{WebUtility.HtmlEncode(f.CveId)}</code></td>")
-              .Append($"<td>{WebUtility.HtmlEncode(f.Severity)}{kevBadge}</td>")
-              .Append($"<td>{WebUtility.HtmlEncode(f.PackageName)}@{WebUtility.HtmlEncode(f.PackageVersion)}</td>")
-              .Append($"<td style=\"color:#34D399;\">{WebUtility.HtmlEncode(string.IsNullOrEmpty(f.FixedVersion) ? "—" : f.FixedVersion)}</td>")
-              .Append($"<td style=\"color:#94A3B8;white-space:nowrap;\">{f.FirstSeenAt.UtcDateTime:yyyy-MM-dd}</td>")
-              .Append($"<td style=\"color:#94A3B8;white-space:nowrap;\">{f.LastSeenAt.UtcDateTime:yyyy-MM-dd}</td>")
-              .Append("</tr>");
+            var fixText = string.IsNullOrEmpty(f.FixedVersion) ? "No fix yet" : WebUtility.HtmlEncode(f.FixedVersion);
+            var slaText = f.SlaDueAt.HasValue ? f.SlaDueAt.Value.UtcDateTime.ToString("yyyy-MM-dd") : "—";
+
+            sb.Append($"""
+              <tr>
+                <td style="padding-bottom:10px;">
+                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#0F172A" style="width:100%;table-layout:fixed;background-color:#0F172A;border:1px solid #1E293B;border-radius:8px;">
+                    <tr>
+                      <td class="wrap-text" style="padding:12px 14px;">
+                        <div style="margin-bottom:6px;line-height:1.6;">
+                          <span style="display:inline-block;background-color:#1E293B;color:#F8FAFC;padding:2px 7px;border-radius:4px;font-size:11px;font-weight:700;line-height:1.2;">P{f.PriorityScore}</span>&nbsp;<span style="display:inline-block;background-color:{sevBg};color:#FFFFFF;padding:2px 7px;border-radius:4px;font-size:11px;font-weight:700;line-height:1.2;">{WebUtility.HtmlEncode(f.Severity)}</span>{kevBadge}&nbsp;<strong style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:13px;color:#F8FAFC;word-break:break-all;">{WebUtility.HtmlEncode(f.CveId)}</strong>
+                        </div>
+                        <div style="font-size:13px;line-height:1.5;color:#E2E8F0;margin-bottom:6px;word-break:break-word;">
+                          <span style="color:#94A3B8;">Package:</span> <strong>{WebUtility.HtmlEncode(f.PackageName)}@{WebUtility.HtmlEncode(f.PackageVersion)}</strong> <span style="color:#64748B;">({WebUtility.HtmlEncode(f.Ecosystem)})</span><br />
+                          <span style="color:#94A3B8;">Fix:</span> <strong style="color:#34D399;">{fixText}</strong>
+                        </div>
+                        <div style="font-size:11px;line-height:1.5;color:#94A3B8;border-top:1px solid #1E293B;padding-top:6px;">
+                          First Reported: <strong style="color:#CBD5E1;">{f.FirstSeenAt.UtcDateTime:yyyy-MM-dd}</strong> &nbsp;&middot;&nbsp; Last Reported: <strong style="color:#CBD5E1;">{f.LastSeenAt.UtcDateTime:yyyy-MM-dd}</strong> &nbsp;&middot;&nbsp; SLA: <strong style="color:#CBD5E1;">{slaText}</strong>
+                        </div>
+                      </td>
+                    </tr>
+                  </table>
+                </td>
+              </tr>
+            """);
         }
-        sb.Append("</tbody></table>");
+
+        if (findings.Count > ordered.Count)
+        {
+            sb.Append($"""
+              <tr>
+                <td style="padding-top:2px;font-size:11px;color:#94A3B8;">
+                  Showing top {ordered.Count} of {findings.Count} open findings. Open Muster for the complete list.
+                </td>
+              </tr>
+            """);
+        }
+
+        sb.Append("</table>");
         return sb.ToString();
     }
 
@@ -394,7 +465,13 @@ public sealed class EmailEscalationService(
             ["custom_note"] = req.CustomNote ?? ""
         };
 
-        var effectiveTemplate = string.IsNullOrWhiteSpace(template.LogoUrl)
+        var isPublicLogoHost = Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) &&
+            !baseUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) &&
+            !baseUri.Host.EndsWith(".ts.net", StringComparison.OrdinalIgnoreCase) &&
+            !baseUri.Host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) &&
+            !System.Net.IPAddress.TryParse(baseUri.Host, out _);
+
+        var effectiveTemplate = string.IsNullOrWhiteSpace(template.LogoUrl) && isPublicLogoHost
             ? template with { LogoUrl = $"{baseUrl}/logo.png" }
             : template;
 

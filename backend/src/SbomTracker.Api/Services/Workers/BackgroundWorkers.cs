@@ -175,6 +175,17 @@ public sealed class ScanWorkerService(
                 await store.UpdateRepositoryScanStateAsync(repo.Id, resolvedSha, DateTimeOffset.UtcNow, "Succeeded", ct);
                 await store.UpdateScanJobAsync(job with { Status = "Succeeded", CommitSha = resolvedSha, CompletedAt = DateTimeOffset.UtcNow }, ct);
                 await store.AppendScanJobLogAsync(job.Id, "Info", $"Scan succeeded: {compRecords.Count} components, {detectedVulns.Count} vulnerabilities ({kevAlerts} KEV).", ct);
+
+                // Trigger OSV & EPSS enrichment so newly discovered components/CVEs get real-time advisories & EPSS immediately
+                try
+                {
+                    await threatIntelService.SyncFeedAsync("osv", ct);
+                    await threatIntelService.SyncFeedAsync("epss", ct);
+                }
+                catch (Exception intelEx)
+                {
+                    logger.LogDebug(intelEx, "Post-scan OSV/EPSS enrichment skipped or partial.");
+                }
                 return;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)

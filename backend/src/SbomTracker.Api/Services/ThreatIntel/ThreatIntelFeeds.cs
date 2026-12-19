@@ -38,17 +38,17 @@ public static class PriorityScoringEngine
         double epssScore,
         bool isDirect)
     {
-        // Severity / CVSS (up to 25)
-        var sevPts = cvssScore > 0
-            ? (int)Math.Round(Math.Clamp(cvssScore, 0, 10) * 2.5)
-            : SeverityLevels.Normalize(severity) switch
-            {
-                SeverityLevels.Critical => 25,
-                SeverityLevels.High => 19,
-                SeverityLevels.Medium => 12,
-                SeverityLevels.Low => 5,
-                _ => 2
-            };
+        // Severity / CVSS (up to 25 — use max of CVSS score and normalized severity floor)
+        var sevFloor = SeverityLevels.Normalize(severity) switch
+        {
+            SeverityLevels.Critical => 25,
+            SeverityLevels.High => 19,
+            SeverityLevels.Medium => 12,
+            SeverityLevels.Low => 5,
+            _ => 2
+        };
+        var cvssPts = cvssScore > 0 ? (int)Math.Round(Math.Clamp(cvssScore, 0, 10) * 2.5) : 0;
+        var sevPts = Math.Max(sevFloor, cvssPts);
 
         var kevPts = isKev ? 30 : 0;
         var ransomPts = isKev && kevRansomwareUse ? 5 : 0;

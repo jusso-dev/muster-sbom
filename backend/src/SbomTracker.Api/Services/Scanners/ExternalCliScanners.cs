@@ -328,14 +328,21 @@ public sealed class ScannerOrchestrator(
             try
             {
                 var res = await gen.GenerateAsync(ctx, ct);
-                // If an external CLI found 0 components (e.g., unsupported manifest), enrich with built-in parser
-                if (res.Components.Count == 0 && gen.Name != "builtin-manifest-sbom")
+                // Merge with built-in manifest parser so bare manifests (.csproj, package.json, Cargo.toml,
+                // composer.json, Gemfile, Dockerfile, CI pipelines) complement lockfile-only CLI tools like syft.
+                if (gen.Name != "builtin-manifest-sbom")
                 {
                     var builtIn = sbomGenerators.FirstOrDefault(g => g.Name == "builtin-manifest-sbom");
                     if (builtIn is not null)
                     {
-                        var fallback = await builtIn.GenerateAsync(ctx, ct);
-                        if (fallback.Components.Count > 0) return fallback;
+                        var extra = await builtIn.GenerateAsync(ctx, ct);
+                        if (extra.Components.Count > 0)
+                        {
+                            var merged = MergeComponents(res.Components, extra.Components);
+                            var cdx = SbomDocumentBuilder.BuildCycloneDxJson(ctx, $"{res.ScannerName}+builtin", merged);
+                            var spdx = SbomDocumentBuilder.BuildSpdxJson(ctx, $"{res.ScannerName}+builtin", merged);
+                            return new GeneratedSbomResult($"{res.ScannerName}+builtin", merged, cdx, spdx);
+                        }
                     }
                 }
                 return res;
@@ -347,6 +354,39 @@ public sealed class ScannerOrchestrator(
         }
 
         throw new InvalidOperationException("No SBOM generator succeeded.");
+    }
+
+    private static List<ParsedComponent> MergeComponents(
+        IReadOnlyList<ParsedComponent> primary,
+        IReadOnlyList<ParsedComponent> supplemental)
+    {
+        static string Key(ParsedComponent c) => $"{c.Ecosystem.ToLowerInvariant()}::{c.Name.ToLowerInvariant()}::{c.Version.TrimStart('v', 'V').ToLowerInvariant()}";
+        var map = new Dictionary<string, ParsedComponent>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var c in primary)
+        {
+            if (c.Ecosystem.Equals("generic", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(c.Version))
+                continue;
+            map[Key(c)] = c;
+        }
+        foreach (var c in supplemental)
+        {
+            var k = Key(c);
+            if (map.TryGetValue(k, out var existing))
+            {
+                map[k] = existing with
+                {
+                    IsDirect = existing.IsDirect || c.IsDirect,
+                    License = string.IsNullOrWhiteSpace(existing.License) ? c.License : existing.License,
+                    ManifestPath = string.IsNullOrWhiteSpace(existing.ManifestPath) ? c.ManifestPath : existing.ManifestPath
+                };
+            }
+            else
+            {
+                map[k] = c;
+            }
+        }
+        return map.Values.OrderBy(c => c.Ecosystem).ThenBy(c => c.Name).ToList();
     }
 
     public async Task<IReadOnlyList<DetectedVulnerability>> ScanVulnerabilitiesAsync(VulnScanContext ctx, CancellationToken ct = default)

@@ -82,11 +82,14 @@ public sealed class AzureDevOpsClient(
             foreach (var r in repos.Value)
             {
                 if (r.IsDisabled) continue;
+                // Skip uninitialized empty Azure DevOps repos that have no default branch / zero commits
+                if (string.IsNullOrWhiteSpace(r.DefaultBranch)) continue;
                 if (!MatchesFilters(r.Name, org.IncludeReposFilter, org.ExcludeReposFilter))
                     continue;
 
                 var branch = NormalizeBranchName(r.DefaultBranch);
                 var headSha = await GetBranchHeadShaAsync(client, baseUrl, proj.Name, r.Id, branch, auth, ct);
+                if (string.IsNullOrWhiteSpace(headSha)) continue;
 
                 discovered.Add(new DiscoveredAzDoRepo(
                     r.Id,

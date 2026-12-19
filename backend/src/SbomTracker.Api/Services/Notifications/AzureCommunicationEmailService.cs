@@ -243,6 +243,8 @@ public static class EmailTemplateRenderer
                   <th style="border-bottom:1px solid #1E293B;">Severity / KEV</th>
                   <th style="border-bottom:1px solid #1E293B;">Package</th>
                   <th style="border-bottom:1px solid #1E293B;">Fix</th>
+                  <th style="border-bottom:1px solid #1E293B;">First Reported</th>
+                  <th style="border-bottom:1px solid #1E293B;">Last Reported</th>
                 </tr>
               </thead>
               <tbody>
@@ -259,6 +261,8 @@ public static class EmailTemplateRenderer
               .Append($"<td>{WebUtility.HtmlEncode(f.Severity)}{kevBadge}</td>")
               .Append($"<td>{WebUtility.HtmlEncode(f.PackageName)}@{WebUtility.HtmlEncode(f.PackageVersion)}</td>")
               .Append($"<td style=\"color:#34D399;\">{WebUtility.HtmlEncode(string.IsNullOrEmpty(f.FixedVersion) ? "—" : f.FixedVersion)}</td>")
+              .Append($"<td style=\"color:#94A3B8;white-space:nowrap;\">{f.FirstSeenAt.UtcDateTime:yyyy-MM-dd}</td>")
+              .Append($"<td style=\"color:#94A3B8;white-space:nowrap;\">{f.LastSeenAt.UtcDateTime:yyyy-MM-dd}</td>")
               .Append("</tr>");
         }
         sb.Append("</tbody></table>");
@@ -358,6 +362,16 @@ public sealed class EmailEscalationService(
         var now = DateTimeOffset.UtcNow;
         var overdueCount = targetFindings.Count(f => f.SlaDueAt.HasValue && f.SlaDueAt.Value < now);
         var kevCount = targetFindings.Count(f => f.IsKev);
+        var firstReported = targetFindings.Count > 0
+            ? targetFindings.Min(f => f.FirstSeenAt).UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'")
+            : now.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'");
+        var lastReported = targetFindings.Count > 0
+            ? targetFindings.Max(f => f.LastSeenAt).UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'")
+            : now.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'");
+        var lastPriorSent = priorLogs.FirstOrDefault(l => l.Status == "Sent");
+        var lastNotified = lastPriorSent is not null
+            ? lastPriorSent.SentAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'")
+            : "First notification";
 
         var recipients = ResolveRecipients(req.OverrideRecipients, team?.NotificationEmails, acs.DefaultEscalationEmails);
         var baseUrl = appOptions.Value.PublicBaseUrl.TrimEnd('/');
@@ -371,6 +385,9 @@ public sealed class EmailEscalationService(
             ["kev_count"] = kevCount.ToString(),
             ["overdue_count"] = overdueCount.ToString(),
             ["sla_due"] = slaDue?.ToString("yyyy-MM-dd") ?? "Immediate",
+            ["first_reported"] = firstReported,
+            ["last_reported"] = lastReported,
+            ["last_notified"] = lastNotified,
             ["mttr_display"] = EmailTemplateRenderer.FormatMttr(mttrHours),
             ["nag_count"] = nagCount.ToString(),
             ["portal_url"] = report is not null ? $"{baseUrl}/reports" : $"{baseUrl}/vulnerabilities",

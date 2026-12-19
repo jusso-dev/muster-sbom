@@ -440,6 +440,9 @@ public static class AdminEndpoints
                 ["kev_count"] = "1",
                 ["overdue_count"] = "3",
                 ["sla_due"] = DateTimeOffset.UtcNow.AddDays(3).ToString("yyyy-MM-dd"),
+                ["first_reported"] = DateTimeOffset.UtcNow.AddDays(-9).UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'"),
+                ["last_reported"] = DateTimeOffset.UtcNow.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'"),
+                ["last_notified"] = DateTimeOffset.UtcNow.AddDays(-1).UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'"),
                 ["mttr_display"] = "18.4h",
                 ["nag_count"] = "2",
                 ["portal_url"] = "https://muster.example.com/reports"

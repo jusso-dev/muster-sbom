@@ -121,6 +121,7 @@ namespace SbomTracker.Api.Serialization;
 [JsonSerializable(typeof(OsvScannerReport))]
 [JsonSerializable(typeof(OsvBatchQueryRequest))]
 [JsonSerializable(typeof(OsvBatchQueryResponse))]
+[JsonSerializable(typeof(OsvVuln))]
 [JsonSerializable(typeof(CisaKevCatalog))]
 [JsonSerializable(typeof(EpssApiResponse))]
 [JsonSerializable(typeof(PwnWatchResponse))]

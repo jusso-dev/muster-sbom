@@ -266,9 +266,17 @@ public sealed class OsvVuln
     [JsonPropertyName("aliases")] public List<string>? Aliases { get; set; }
     [JsonPropertyName("summary")] public string? Summary { get; set; }
     [JsonPropertyName("details")] public string? Details { get; set; }
+    [JsonPropertyName("published")] public string? Published { get; set; }
+    [JsonPropertyName("modified")] public string? Modified { get; set; }
     [JsonPropertyName("severity")] public List<OsvSeverity>? Severity { get; set; }
+    [JsonPropertyName("database_specific")] public OsvDatabaseSpecific? DatabaseSpecific { get; set; }
     [JsonPropertyName("affected")] public List<OsvAffected>? Affected { get; set; }
     [JsonPropertyName("references")] public List<OsvReference>? References { get; set; }
+}
+
+public sealed class OsvDatabaseSpecific
+{
+    [JsonPropertyName("severity")] public string? Severity { get; set; }
 }
 
 public sealed class OsvSeverity

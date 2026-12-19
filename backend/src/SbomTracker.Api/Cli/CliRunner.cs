@@ -95,9 +95,11 @@ public static class CliRunner
         var kevSet = new Dictionary<string, CisaKevEntry>(StringComparer.OrdinalIgnoreCase);
         var epssMap = new Dictionary<string, (double Score, double Pct)>(StringComparer.OrdinalIgnoreCase);
 
+        var osvDates = new Dictionary<string, (DateTimeOffset? Published, DateTimeOffset? Modified)>(StringComparer.OrdinalIgnoreCase);
+
         if (!skipOnlineIntel)
         {
-            // Query OSV batch API for any components not already covered by CLI scanners
+            // Query OSV batch API and hydrate individual vulnerability records for CVE aliases, severities, fixes & dates
             try
             {
                 var purls = sbom.Components.Where(c => !string.IsNullOrWhiteSpace(c.Purl) && !c.Purl.StartsWith("pkg:generic/", StringComparison.OrdinalIgnoreCase)).Take(100).ToList();
@@ -111,16 +113,59 @@ public static class CliRunner
                         var parsed = JsonSerializer.Deserialize(await resp.Content.ReadAsStringAsync(ct), AppJsonSerializerContext.Default.OsvBatchQueryResponse);
                         if (parsed?.Results is not null)
                         {
+                            // Collect unique OSV IDs to hydrate full CVE aliases, severity, fixed versions & published dates
+                            var uniqueIds = parsed.Results
+                                .SelectMany(r => r.Vulns ?? [])
+                                .Select(v => v.Id)
+                                .Where(id => !string.IsNullOrWhiteSpace(id))
+                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                .Take(60)
+                                .ToList();
+
+                            var hydrated = new System.Collections.Concurrent.ConcurrentDictionary<string, OsvVuln>(StringComparer.OrdinalIgnoreCase);
+                            using var gate = new SemaphoreSlim(12);
+                            await Task.WhenAll(uniqueIds.Select(async id =>
+                            {
+                                await gate.WaitAsync(ct);
+                                try
+                                {
+                                    using var vResp = await http.GetAsync($"https://api.osv.dev/v1/vulns/{Uri.EscapeDataString(id)}", ct);
+                                    if (vResp.IsSuccessStatusCode)
+                                    {
+                                        var full = JsonSerializer.Deserialize(await vResp.Content.ReadAsStringAsync(ct), AppJsonSerializerContext.Default.OsvVuln);
+                                        if (full is not null) hydrated[id] = full;
+                                    }
+                                }
+                                catch { /* non-fatal per-advisory hydration failure */ }
+                                finally { gate.Release(); }
+                            }));
+
                             for (var i = 0; i < parsed.Results.Count && i < purls.Count; i++)
                             {
                                 var comp = purls[i];
-                                foreach (var v in parsed.Results[i].Vulns ?? [])
+                                foreach (var stub in parsed.Results[i].Vulns ?? [])
                                 {
+                                    var v = hydrated.GetValueOrDefault(stub.Id, stub);
                                     var cve = v.Aliases?.FirstOrDefault(a => a.StartsWith("CVE-", StringComparison.OrdinalIgnoreCase)) ?? v.Id;
                                     if (detected.Any(d => d.CveId.Equals(cve, StringComparison.OrdinalIgnoreCase) && d.PackagePurl.Equals(comp.Purl, StringComparison.OrdinalIgnoreCase)))
                                         continue;
                                     var fix = v.Affected?.SelectMany(a => a.Ranges ?? []).SelectMany(r => r.Events ?? []).FirstOrDefault(e => !string.IsNullOrWhiteSpace(e.Fixed))?.Fixed ?? "";
-                                    detected.Add(new DetectedVulnerability(cve, v.Id, v.Summary ?? cve, v.Details ?? "", comp.Purl, comp.Name, comp.Version, comp.Ecosystem, fix, SeverityLevels.High, 7.5));
+                                    var dbSev = v.DatabaseSpecific?.Severity;
+                                    var normSev = !string.IsNullOrWhiteSpace(dbSev)
+                                        ? (dbSev.Equals("MODERATE", StringComparison.OrdinalIgnoreCase) ? SeverityLevels.Medium : SeverityLevels.Normalize(dbSev))
+                                        : SeverityLevels.High;
+                                    var cvss = normSev switch
+                                    {
+                                        SeverityLevels.Critical => 9.5,
+                                        SeverityLevels.High => 7.5,
+                                        SeverityLevels.Medium => 5.5,
+                                        SeverityLevels.Low => 3.1,
+                                        _ => 5.0
+                                    };
+                                    DateTimeOffset? pub = DateTimeOffset.TryParse(v.Published, out var pDt) ? pDt.ToUniversalTime() : null;
+                                    DateTimeOffset? mod = DateTimeOffset.TryParse(v.Modified, out var mDt) ? mDt.ToUniversalTime() : null;
+                                    osvDates[cve] = (pub, mod);
+                                    detected.Add(new DetectedVulnerability(cve, v.Id, v.Summary ?? cve, v.Details ?? "", comp.Purl, comp.Name, comp.Version, comp.Ecosystem, fix, normSev, cvss));
                                 }
                             }
                         }
@@ -163,6 +208,7 @@ public static class CliRunner
         var fakeSnapId = Guid.NewGuid();
         var compByPurl = sbom.Components.GroupBy(c => c.Purl, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
+        var nowUtc = DateTimeOffset.UtcNow;
         var findings = detected.Select(d =>
         {
             var isKev = kevSet.TryGetValue(d.CveId, out var kevEntry);
@@ -171,12 +217,13 @@ public static class CliRunner
             var (epss, pct) = epssMap.TryGetValue(d.CveId, out var ep) ? ep : (0.0, 0.0);
             var isDirect = compByPurl.TryGetValue(d.PackagePurl, out var comp) && comp.IsDirect;
             var score = PriorityScoringEngine.ComputeBreakdown(sev, d.CvssScore, isKev, ransomware, false, false, epss, isDirect).TotalScore;
+            var firstSeen = osvDates.TryGetValue(d.CveId, out var dtPair) && dtPair.Published.HasValue ? dtPair.Published.Value : nowUtc;
             return new VulnerabilityFindingRecord(
                 Guid.NewGuid(), fakeRepoId, fakeSnapId, null, d.CveId, d.AdvisoryId, d.Title, d.Description,
                 d.PackagePurl, d.PackageName, d.PackageVersion, d.Ecosystem, d.FixedVersion, isDirect,
                 sev, d.CvssScore, epss, pct, isKev, null, null, ransomware, false, null, false, null,
                 score, FindingStatuses.New, null, null, PriorityScoringEngine.ComputeSlaDueAt(sev, isKev, null),
-                null, null, null, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+                null, null, null, firstSeen, nowUtc, nowUtc);
         }).OrderByDescending(f => f.PriorityScore).ToList();
 
         // Write artifacts
@@ -207,13 +254,15 @@ public static class CliRunner
         {
             var (ep, key) = AzureCommunicationEmailClient.ParseConnectionString(acsConnStr);
             var recipients = emailTo.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+            var firstRep = findings.Count > 0 ? findings.Min(f => f.FirstSeenAt).UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'") : nowUtc.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'");
+            var lastRep = nowUtc.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'");
             var tpl = new EmailTemplateRecord(
                 Guid.Empty, "pipeline-alert", "Pipeline SBOM Alert", kevCount > 0 ? "KevAlert" : "SlaNag",
                 kevCount > 0
                     ? "[URGENT KEV] {{project_name}}/{{repo_name}}: {{kev_count}} KEV / {{open_count}} findings in pipeline"
                     : "[Muster Pipeline] {{project_name}}/{{repo_name}}: {{open_count}} findings detected",
                 opts.GetValueOrDefault("template-title") ?? (kevCount > 0 ? "Pipeline KEV Security Alert" : "Pipeline SBOM Scan Summary"),
-                "<p>Automated Azure DevOps pipeline scan for <strong>{{project_name}} / {{repo_name}}</strong> (<code>{{branch}}</code> @ <code>{{commit}}</code>) found <strong>{{open_count}}</strong> vulnerability findings (<strong>{{kev_count}} CISA KEV</strong>).</p>{{findings_table}}",
+                "<p>Automated Azure DevOps pipeline scan for <strong>{{project_name}} / {{repo_name}}</strong> (<code>{{branch}}</code> @ <code>{{commit}}</code>) identified <strong>{{open_count}}</strong> vulnerability findings (<strong>{{kev_count}} CISA KEV</strong>).</p><ul><li><strong>Earliest Advisory / First Reported:</strong> {{first_reported}}</li><li><strong>Pipeline Scan (Last Reported):</strong> {{last_reported}}</li><li><strong>Target SLA Due:</strong> {{sla_due}}</li></ul>{{findings_table}}",
                 opts.GetValueOrDefault("template-footer") ?? "Sent by Muster .NET 11 Native AOT CLI via Azure Communication Services",
                 opts.GetValueOrDefault("primary-color") ?? (kevCount > 0 ? "#991B1B" : "#4F46E5"),
                 opts.GetValueOrDefault("accent-color") ?? "#22D3EE",
@@ -231,6 +280,9 @@ public static class CliRunner
                 ["open_count"] = findings.Count.ToString(),
                 ["kev_count"] = kevCount.ToString(),
                 ["overdue_count"] = "0",
+                ["first_reported"] = firstRep,
+                ["last_reported"] = lastRep,
+                ["last_notified"] = lastRep,
                 ["mttr_display"] = "N/A",
                 ["nag_count"] = "1",
                 ["sla_due"] = DateTimeOffset.UtcNow.AddDays(kevCount > 0 ? 7 : 14).ToString("yyyy-MM-dd"),

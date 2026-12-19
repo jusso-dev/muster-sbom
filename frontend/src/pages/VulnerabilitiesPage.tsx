@@ -383,6 +383,9 @@ export function VulnerabilitiesPage() {
                           {f.isOverdue && <AlertTriangle className="h-3 w-3" />}
                           {f.slaDueAt ? `Due ${formatDate(f.slaDueAt)}` : 'No SLA'}
                         </div>
+                        <div className="text-[11px] text-slate-500">
+                          First: {formatDate(f.firstSeenAt)} · Last: {formatDate(f.lastSeenAt)}
+                        </div>
                       </td>
                       <td className="p-3 space-y-1">
                         <Badge className={statusBadgeClass(f.status)}>{f.status}</Badge>

@@ -30,7 +30,7 @@ public static class ReportExporter
     public static string BuildFindingsCsv(IReadOnlyList<VulnerabilityFindingRecord> findings)
     {
         var sb = new StringBuilder();
-        sb.AppendLine("CVE,Severity,PriorityScore,KEV,PwnWatch,CveNow,CVSS,EPSS,Package,Version,FixedVersion,Ecosystem,Direct,Status,SlaDueAt");
+        sb.AppendLine("CVE,Severity,PriorityScore,KEV,PwnWatch,CveNow,CVSS,EPSS,Package,Version,FixedVersion,Ecosystem,Direct,Status,FirstReported,LastReported,SlaDueAt");
         foreach (var f in findings)
         {
             sb.Append(Csv(f.CveId)).Append(',')
@@ -47,6 +47,8 @@ public static class ReportExporter
               .Append(Csv(f.Ecosystem)).Append(',')
               .Append(f.IsDirect ? "Direct" : "Transitive").Append(',')
               .Append(Csv(f.Status)).Append(',')
+              .Append(f.FirstSeenAt.UtcDateTime.ToString("yyyy-MM-dd")).Append(',')
+              .Append(f.LastSeenAt.UtcDateTime.ToString("yyyy-MM-dd")).Append(',')
               .Append(f.SlaDueAt?.ToString("yyyy-MM-dd") ?? "").AppendLine();
         }
         return sb.ToString();
@@ -119,7 +121,7 @@ public static class ReportExporter
             </div>
             <h2>Vulnerability Findings</h2>
             <table>
-              <thead><tr><th>Priority</th><th>CVE</th><th>Severity / Intel</th><th>Package</th><th>Fixed In</th><th>EPSS</th><th>Status</th><th>SLA</th></tr></thead>
+              <thead><tr><th>Priority</th><th>CVE</th><th>Severity / Intel</th><th>Package</th><th>Fixed In</th><th>EPSS</th><th>Status</th><th>First Reported</th><th>Last Reported</th><th>SLA</th></tr></thead>
               <tbody>
             """);
 
@@ -137,6 +139,8 @@ public static class ReportExporter
               .Append($"<td>{enc(string.IsNullOrEmpty(f.FixedVersion) ? "—" : f.FixedVersion)}</td>")
               .Append($"<td>{(f.EpssScore * 100):0.1}%</td>")
               .Append($"<td>{enc(f.Status)}</td>")
+              .Append($"<td>{f.FirstSeenAt.UtcDateTime:yyyy-MM-dd}</td>")
+              .Append($"<td>{f.LastSeenAt.UtcDateTime:yyyy-MM-dd}</td>")
               .Append($"<td>{(f.SlaDueAt.HasValue ? f.SlaDueAt.Value.ToString("yyyy-MM-dd") : "—")}</td>")
               .Append("</tr>");
         }

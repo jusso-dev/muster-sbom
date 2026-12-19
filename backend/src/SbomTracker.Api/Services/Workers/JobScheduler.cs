@@ -83,7 +83,9 @@ public sealed class JobSchedulerService(
 {
     private static readonly TimeSpan Tick = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(30);
-    private readonly string _instanceId = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}"[..48];
+    private readonly string _instanceId = Truncate($"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}", 64);
+
+    private static string Truncate(string v, int max) => v.Length <= max ? v : v[..max];
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

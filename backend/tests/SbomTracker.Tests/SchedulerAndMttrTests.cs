@@ -42,6 +42,17 @@ public sealed class SchedulerAndMttrTests
         Assert.Null(CronSchedule.ValidateMinimumInterval("* * * * *", "UTC", ScheduledJobTypes.SessionPurge));
     }
 
+    // Regression: the scheduler must construct on hosts with short machine names (container IDs).
+    [Fact]
+    public void JobScheduler_Constructs_WithShortMachineName()
+    {
+        var store = new InMemorySbomStore();
+        var svc = new JobSchedulerService(store, null!,
+            Microsoft.Extensions.Options.Options.Create(new SbomTracker.Api.Configuration.WorkerOptions()),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<JobSchedulerService>.Instance);
+        Assert.NotNull(svc);
+    }
+
     // ---------------- Leasing ----------------
 
     [Fact]

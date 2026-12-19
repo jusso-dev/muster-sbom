@@ -12,6 +12,9 @@ public sealed record ResolvedProjectAccess(
     public static string ProjectKey(Guid orgId, string projectName) =>
         $"{orgId:N}::{projectName.Trim().ToLowerInvariant()}";
 
+    public bool HasExplicitGrantForRepository(RepositoryRecord repo) =>
+        UserProjectAccessLevels.ContainsKey(ProjectKey(repo.OrgId, repo.ProjectName));
+
     public bool CanViewRepository(RepositoryRecord repo, AuthenticatedUser user)
     {
         if (HasGlobalVisibility) return true;
@@ -26,7 +29,7 @@ public sealed record ResolvedProjectAccess(
         if (UserHasExplicitProjectGrants)
             return UserProjectAccessLevels.ContainsKey(key);
 
-        // Fallback when no project grants are configured yet: default team scope.
+        // Fallback when no project grants are configured yet: default team scope (fail-closed if unassigned).
         return repo.DefaultTeamId.HasValue && user.CanViewTeam(repo.DefaultTeamId.Value);
     }
 
@@ -34,6 +37,10 @@ public sealed record ResolvedProjectAccess(
     {
         if (HasGlobalVisibility) return true;
         if (!CanViewRepository(repo, user)) return false;
+
+        // Defense-in-depth: user's application role must also allow management (ReadOnly/TeamMember cannot escalate).
+        var hasLeadRole = user.Roles.Contains(AppRoles.TeamLead, StringComparer.OrdinalIgnoreCase);
+        if (!hasLeadRole) return false;
 
         var key = ProjectKey(repo.OrgId, repo.ProjectName);
         if (UserProjectAccessLevels.TryGetValue(key, out var level))
@@ -47,11 +54,44 @@ public sealed record ResolvedProjectAccess(
         if (HasGlobalVisibility) return true;
         if (!CanViewRepository(repo, user)) return false;
 
+        // Defense-in-depth: ReadOnly application role can NEVER mutate even if a group grant is Contributor/Lead.
+        var hasContributorRole =
+            user.Roles.Contains(AppRoles.TeamLead, StringComparer.OrdinalIgnoreCase) ||
+            user.Roles.Contains(AppRoles.TeamMember, StringComparer.OrdinalIgnoreCase);
+        if (!hasContributorRole) return false;
+
         var key = ProjectKey(repo.OrgId, repo.ProjectName);
         if (UserProjectAccessLevels.TryGetValue(key, out var level))
             return level is "Lead" or "Contributor";
 
         return repo.DefaultTeamId.HasValue && user.CanContributeToTeam(repo.DefaultTeamId.Value);
+    }
+
+    public bool CanViewReport(SbomReportRecord report, RepositoryRecord repo, AuthenticatedUser user)
+    {
+        if (HasGlobalVisibility) return true;
+        if (!CanViewRepository(repo, user)) return false;
+        if (user.CanViewTeam(report.AssignedTeamId)) return true;
+        // Explicit project Lead on this repo can also view reports for their project.
+        var key = ProjectKey(repo.OrgId, repo.ProjectName);
+        return UserProjectAccessLevels.TryGetValue(key, out var level) &&
+               level.Equals("Lead", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public bool CanManageReport(SbomReportRecord report, RepositoryRecord repo, AuthenticatedUser user)
+    {
+        if (HasGlobalVisibility) return true;
+        if (!CanManageRepository(repo, user)) return false;
+        return user.CanManageTeam(report.AssignedTeamId) ||
+               (UserProjectAccessLevels.TryGetValue(ProjectKey(repo.OrgId, repo.ProjectName), out var level) &&
+                level.Equals("Lead", StringComparison.OrdinalIgnoreCase));
+    }
+
+    public bool CanContributeToReport(SbomReportRecord report, RepositoryRecord repo, AuthenticatedUser user)
+    {
+        if (HasGlobalVisibility) return true;
+        if (!CanContributeToRepository(repo, user)) return false;
+        return user.CanContributeToTeam(report.AssignedTeamId) || HasExplicitGrantForRepository(repo);
     }
 }
 

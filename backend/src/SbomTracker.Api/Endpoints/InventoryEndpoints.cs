@@ -26,15 +26,13 @@ public static class InventoryEndpoints
             var visibleFindings = allFindings.Where(f => visibleRepoIds.Contains(f.RepositoryId)).ToList();
 
             var allReports = await store.ListReportsAsync(ct);
-            var visibleReports = allReports.Where(r => visibleRepoIds.Contains(r.RepositoryId)).ToList();
+            var visibleRepoMap = visibleRepos.ToDictionary(r => r.Id);
+            var visibleReports = allReports.Where(r => visibleRepoMap.TryGetValue(r.RepositoryId, out var repo) && scope.CanViewReport(r, repo, user)).ToList();
 
             var teams = await store.ListTeamsAsync(ct);
-            var visibleTeamIds = visibleRepos.Where(r => r.DefaultTeamId.HasValue).Select(r => r.DefaultTeamId!.Value)
-                .Concat(visibleFindings.Where(f => f.AssignedTeamId.HasValue).Select(f => f.AssignedTeamId!.Value))
-                .ToHashSet();
             var visibleTeams = user.HasGlobalVisibility
                 ? teams
-                : teams.Where(t => user.CanViewTeam(t.Id) || visibleTeamIds.Contains(t.Id)).ToList();
+                : teams.Where(t => user.CanViewTeam(t.Id)).ToList();
 
             var now = DateTimeOffset.UtcNow;
             var openFindings = visibleFindings.Where(f => !FindingStatuses.IsClosed(f.Status)).ToList();

@@ -36,7 +36,12 @@ public static class FindingsAndReportsEndpoints
                 .GroupBy(t => t.FindingId!.Value)
                 .ToDictionary(g => g.Key, g => (IReadOnlyList<LinkedTicketRecord>)g.ToList());
 
-            var findings = (await store.ListFindingsAsync(ct)).Where(f => visibleRepoIds.Contains(f.RepositoryId)).ToList();
+            var findings = (await store.ListFindingsAsync(ct)).Where(f =>
+                visibleRepoIds.Contains(f.RepositoryId) &&
+                (user.HasGlobalVisibility ||
+                 !f.AssignedTeamId.HasValue ||
+                 user.CanViewTeam(f.AssignedTeamId.Value) ||
+                 (repoMap.TryGetValue(f.RepositoryId, out var r) && scope.HasExplicitGrantForRepository(r)))).ToList();
             var now = DateTimeOffset.UtcNow;
 
             var filtered = findings.Where(f =>
@@ -77,6 +82,8 @@ public static class FindingsAndReportsEndpoints
             if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
             var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
             if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+            if (!user.HasGlobalVisibility && finding.AssignedTeamId.HasValue && !user.CanViewTeam(finding.AssignedTeamId.Value) && !scope.HasExplicitGrantForRepository(repo))
+                return ApiResults.Error(403, "Forbidden.");
 
             var repos = (await store.ListRepositoriesAsync(ct)).ToDictionary(r => r.Id);
             var teams = (await store.ListTeamsAsync(ct)).ToDictionary(t => t.Id, t => t.Name);
@@ -101,7 +108,7 @@ public static class FindingsAndReportsEndpoints
             var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
             if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
-            var (ok, errorResult) = AuthorizeFindingMutation(user, finding, req);
+            var (ok, errorResult) = AuthorizeFindingMutation(user, scope, repo, finding, req);
             if (!ok) return errorResult!;
 
             var nextStatus = string.IsNullOrWhiteSpace(req.Status) ? finding.Status : req.Status;
@@ -147,8 +154,8 @@ public static class FindingsAndReportsEndpoints
             return Results.Ok(new OperationStatusResponse("Updated", "Finding updated.", finding.Id));
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead, AppRoles.TeamMember);
 
-        // Bulk Triage
-        api.MapPost("/findings/bulk-triage", async (BulkTriageRequest req, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        // Bulk Triage (atomic pre-authorization across every finding's project & team scope)
+        api.MapPost("/findings/bulk-triage", async (BulkTriageRequest req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
             if (!FindingStatuses.IsValid(req.Status))
@@ -156,15 +163,26 @@ public static class FindingsAndReportsEndpoints
             if (req.Status == FindingStatuses.AcceptedRisk)
                 return Results.BadRequest(new ApiErrorResponse("Risk acceptance must be approved individually with justification and expiry date."));
 
-            var updatedCount = 0;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
+            var reposById = (await store.ListRepositoriesAsync(ct)).ToDictionary(r => r.Id);
+            var triageReq = new UpdateFindingTriageRequest(req.Status, req.AssignedTeamId, null, null, null, null);
+            var validatedFindings = new List<VulnerabilityFindingRecord>();
+
+            // Pre-validate ALL requested findings before mutating any of them (fail-closed)
             foreach (var fid in req.FindingIds)
             {
                 var finding = await store.GetFindingByIdAsync(fid, ct);
                 if (finding is null) continue;
-                var triageReq = new UpdateFindingTriageRequest(req.Status, req.AssignedTeamId, null, null, null, null);
-                var (ok, _) = AuthorizeFindingMutation(user, finding, triageReq);
-                if (!ok) return ApiResults.Error(403, $"Not authorized to update finding {fid}.");
+                if (!reposById.TryGetValue(finding.RepositoryId, out var repo))
+                    return ApiResults.Error(403, $"Not authorized to update finding {fid}.");
+                var (ok, err) = AuthorizeFindingMutation(user, scope, repo, finding, triageReq);
+                if (!ok) return err ?? ApiResults.Error(403, $"Not authorized to update finding {fid}.");
+                validatedFindings.Add(finding);
+            }
 
+            var updatedCount = 0;
+            foreach (var finding in validatedFindings)
+            {
                 var resolvedAt = req.Status is FindingStatuses.Mitigated or FindingStatuses.Resolved
                     ? (finding.ResolvedAt ?? DateTimeOffset.UtcNow)
                     : (FindingStatuses.IsClosed(req.Status) ? finding.ResolvedAt : null);
@@ -178,9 +196,9 @@ public static class FindingsAndReportsEndpoints
                 }, ct);
                 if (!string.IsNullOrWhiteSpace(req.Note))
                 {
-                    await store.AddCommentAsync(new FindingCommentRecord(Guid.NewGuid(), fid, null, user.UserId, user.DisplayName, req.Note, DateTimeOffset.UtcNow), ct);
+                    await store.AddCommentAsync(new FindingCommentRecord(Guid.NewGuid(), finding.Id, null, user.UserId, user.DisplayName, req.Note, DateTimeOffset.UtcNow), ct);
                 }
-                await store.AddAuditLogAsync(user.UserId, user.Email, "BulkTriaged", "Finding", fid.ToString(), $"{{\"status\":\"{req.Status}\"}}", ct);
+                await store.AddAuditLogAsync(user.UserId, user.Email, "BulkTriaged", "Finding", finding.Id.ToString(), $"{{\"status\":\"{req.Status}\"}}", ct);
                 updatedCount++;
             }
 
@@ -188,13 +206,15 @@ public static class FindingsAndReportsEndpoints
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead, AppRoles.TeamMember);
 
         // Add Comment to Finding
-        api.MapPost("/findings/{id:guid}/comments", async (Guid id, CreateCommentRequest req, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapPost("/findings/{id:guid}/comments", async (Guid id, CreateCommentRequest req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
             if (string.IsNullOrWhiteSpace(req.Body)) return Results.BadRequest(new ApiErrorResponse("Comment body is required."));
             var finding = await store.GetFindingByIdAsync(id, ct);
             if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
-            if (!CanContributeToFinding(finding, user)) return ApiResults.Error(403, "Forbidden.");
+            var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
+            if (repo is null || !scope.CanContributeToRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var created = await store.AddCommentAsync(new FindingCommentRecord(
                 Guid.NewGuid(), id, null, user.UserId, user.DisplayName, req.Body.Trim(), DateTimeOffset.UtcNow), ct);
@@ -221,7 +241,8 @@ public static class FindingsAndReportsEndpoints
                 .ToDictionary(g => g.Key, g => (IReadOnlyList<LinkedTicketRecord>)g.ToList());
 
             var visible = allReports.Where(r =>
-                visibleRepoIds.Contains(r.RepositoryId) &&
+                repos.TryGetValue(r.RepositoryId, out var repo) &&
+                scope.CanViewReport(r, repo, user) &&
                 (!teamId.HasValue || r.AssignedTeamId == teamId.Value) &&
                 (string.IsNullOrWhiteSpace(status) || r.Status.Equals(status, StringComparison.OrdinalIgnoreCase))).ToList();
 
@@ -243,7 +264,7 @@ public static class FindingsAndReportsEndpoints
             var report = await store.GetReportByIdAsync(id, ct);
             if (report is null) return Results.NotFound(new ApiErrorResponse("Report not found."));
             var repo = await store.GetRepositoryByIdAsync(report.RepositoryId, ct);
-            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+            if (repo is null || !scope.CanViewReport(report, repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var repos = (await store.ListRepositoriesAsync(ct)).ToDictionary(r => r.Id);
             var teams = (await store.ListTeamsAsync(ct)).ToDictionary(t => t.Id, t => t.Name);
@@ -351,12 +372,14 @@ public static class FindingsAndReportsEndpoints
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
 
         // Update Report Status / Owner
-        api.MapPatch("/reports/{id:guid}", async (Guid id, UpdateSbomReportRequest req, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapPatch("/reports/{id:guid}", async (Guid id, UpdateSbomReportRequest req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
             var report = await store.GetReportByIdAsync(id, ct);
             if (report is null) return Results.NotFound(new ApiErrorResponse("Report not found."));
-            if (!user.CanManageTeam(report.AssignedTeamId)) return ApiResults.Error(403, "Forbidden.");
+            var repo = await store.GetRepositoryByIdAsync(report.RepositoryId, ct);
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
+            if (repo is null || !scope.CanManageReport(report, repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             if (req.AssignedTeamId.HasValue && req.AssignedTeamId != report.AssignedTeamId && !user.HasGlobalVisibility)
                 return ApiResults.Error(403, "Only Security Admins/Analysts can reassign reports to another team.");
@@ -379,13 +402,15 @@ public static class FindingsAndReportsEndpoints
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead);
 
         // Add Comment to Report
-        api.MapPost("/reports/{id:guid}/comments", async (Guid id, CreateCommentRequest req, HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        api.MapPost("/reports/{id:guid}/comments", async (Guid id, CreateCommentRequest req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
             if (string.IsNullOrWhiteSpace(req.Body)) return Results.BadRequest(new ApiErrorResponse("Comment body is required."));
             var report = await store.GetReportByIdAsync(id, ct);
             if (report is null) return Results.NotFound(new ApiErrorResponse("Report not found."));
-            if (!user.CanContributeToTeam(report.AssignedTeamId)) return ApiResults.Error(403, "Forbidden.");
+            var repo = await store.GetRepositoryByIdAsync(report.RepositoryId, ct);
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
+            if (repo is null || !scope.CanContributeToReport(report, repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var created = await store.AddCommentAsync(new FindingCommentRecord(
                 Guid.NewGuid(), null, id, user.UserId, user.DisplayName, req.Body.Trim(), DateTimeOffset.UtcNow), ct);
@@ -400,7 +425,7 @@ public static class FindingsAndReportsEndpoints
             var report = await store.GetReportByIdAsync(id, ct);
             if (report is null) return Results.NotFound(new ApiErrorResponse("Report not found."));
             var repo = await store.GetRepositoryByIdAsync(report.RepositoryId, ct);
-            if (repo is null || !scope.CanViewRepository(repo, user)) return ApiResults.Error(403, "Forbidden.");
+            if (repo is null || !scope.CanViewReport(report, repo, user)) return ApiResults.Error(403, "Forbidden.");
 
             var snap = await store.GetSnapshotByIdAsync(report.SnapshotId, ct);
             if (snap is null) return Results.NotFound(new ApiErrorResponse("Report snapshot not found."));
@@ -438,16 +463,17 @@ public static class FindingsAndReportsEndpoints
         // Ticketing Actions & Inbound Two-Way Sync Webhooks
         // =====================================================================
 
-        api.MapPost("/tickets", async (CreateTicketRequest req, HttpContext ctx, ISbomStore store, TicketingService ticketing, CancellationToken ct) =>
+        api.MapPost("/tickets", async (CreateTicketRequest req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, TicketingService ticketing, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
+            var scope = await projectAccess.ResolveForUserAsync(user, ct);
             if (req.FindingId.HasValue)
             {
                 var finding = await store.GetFindingByIdAsync(req.FindingId.Value, ct);
                 if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
-                var allowed = user.HasGlobalVisibility || (finding.AssignedTeamId.HasValue && user.CanManageTeam(finding.AssignedTeamId.Value));
-                if (!allowed) return ApiResults.Error(403, "Forbidden.");
-                var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct) ?? throw new InvalidOperationException("Repo missing");
+                var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
+                if (repo is null || !scope.CanManageRepository(repo, user))
+                    return ApiResults.Error(403, "Forbidden.");
                 var ticket = await ticketing.CreateTicketForFindingAsync(req.ConnectorId, finding, repo, user.Email, req.SummaryOverride, req.DescriptionOverride, ct);
                 return Results.Ok(ticket);
             }
@@ -455,8 +481,9 @@ public static class FindingsAndReportsEndpoints
             {
                 var report = await store.GetReportByIdAsync(req.ReportId.Value, ct);
                 if (report is null) return Results.NotFound(new ApiErrorResponse("Report not found."));
-                if (!user.CanManageTeam(report.AssignedTeamId)) return ApiResults.Error(403, "Forbidden.");
-                var repo = await store.GetRepositoryByIdAsync(report.RepositoryId, ct) ?? throw new InvalidOperationException("Repo missing");
+                var repo = await store.GetRepositoryByIdAsync(report.RepositoryId, ct);
+                if (repo is null || !scope.CanManageReport(report, repo, user))
+                    return ApiResults.Error(403, "Forbidden.");
                 var fids = (await store.ListReportFindingIdsAsync(report.Id, ct)).ToHashSet();
                 var findings = (await store.ListFindingsAsync(ct)).Where(f => fids.Contains(f.Id)).ToList();
                 var ticket = await ticketing.CreateTicketForReportAsync(req.ConnectorId, report, repo, findings, user.Email, req.SummaryOverride, req.DescriptionOverride, ct);
@@ -466,12 +493,35 @@ public static class FindingsAndReportsEndpoints
             return Results.BadRequest(new ApiErrorResponse("Provide either findingId or reportId."));
         }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead);
 
-        // Manual ACS Email Escalation / Nudge ("Annoy Team / Owner")
-        api.MapPost("/emails/nudge", async (SendEmailNudgeRequest req, HttpContext ctx, EmailEscalationService escalation, CancellationToken ct) =>
+        // Manual ACS Email Reminder / Escalation (strictly scoped to caller's projects & teams)
+        api.MapPost("/emails/nudge", async (SendEmailNudgeRequest req, HttpContext ctx, ISbomStore store, ProjectAccessResolver projectAccess, EmailEscalationService escalation, CancellationToken ct) =>
         {
             var user = ctx.GetCurrentUser()!;
-            if (!user.HasGlobalVisibility && req.TeamId.HasValue && !user.CanManageTeam(req.TeamId.Value))
-                return ApiResults.Error(403, "Forbidden.");
+            if (!user.HasGlobalVisibility)
+            {
+                if (!req.TeamId.HasValue && !req.ReportId.HasValue && !req.FindingId.HasValue)
+                    return ApiResults.Error(403, "Forbidden: global email notifications require SecurityAdmin or SecurityAnalyst role.");
+
+                var scope = await projectAccess.ResolveForUserAsync(user, ct);
+                if (req.FindingId.HasValue)
+                {
+                    var finding = await store.GetFindingByIdAsync(req.FindingId.Value, ct);
+                    if (finding is null) return Results.NotFound(new ApiErrorResponse("Finding not found."));
+                    var repo = await store.GetRepositoryByIdAsync(finding.RepositoryId, ct);
+                    if (repo is null || !scope.CanManageRepository(repo, user))
+                        return ApiResults.Error(403, "Forbidden: you cannot send notifications for another project's finding.");
+                }
+                if (req.ReportId.HasValue)
+                {
+                    var report = await store.GetReportByIdAsync(req.ReportId.Value, ct);
+                    if (report is null) return Results.NotFound(new ApiErrorResponse("Report not found."));
+                    var repo = await store.GetRepositoryByIdAsync(report.RepositoryId, ct);
+                    if (repo is null || !scope.CanManageReport(report, repo, user))
+                        return ApiResults.Error(403, "Forbidden: you cannot send notifications for another project's report.");
+                }
+                if (req.TeamId.HasValue && !user.CanManageTeam(req.TeamId.Value))
+                    return ApiResults.Error(403, "Forbidden: you cannot send notifications for another team.");
+            }
 
             var log = await escalation.SendNudgeAsync(req, user.Email, ct);
             return Results.Ok(log);
@@ -543,21 +593,18 @@ public static class FindingsAndReportsEndpoints
         return (false, "");
     }
 
-    private static bool CanViewFinding(VulnerabilityFindingRecord f, AuthenticatedUser user) =>
-        user.HasGlobalVisibility || (f.AssignedTeamId.HasValue && user.CanViewTeam(f.AssignedTeamId.Value));
-
-    private static bool CanContributeToFinding(VulnerabilityFindingRecord f, AuthenticatedUser user) =>
-        user.HasGlobalVisibility || (f.AssignedTeamId.HasValue && user.CanContributeToTeam(f.AssignedTeamId.Value));
-
     private static (bool Ok, IResult? Error) AuthorizeFindingMutation(
         AuthenticatedUser user,
+        ResolvedProjectAccess scope,
+        RepositoryRecord repo,
         VulnerabilityFindingRecord finding,
         UpdateFindingTriageRequest req)
     {
         if (user.HasGlobalVisibility) return (true, null);
 
-        if (!finding.AssignedTeamId.HasValue || !user.CanContributeToTeam(finding.AssignedTeamId.Value))
-            return (false, ApiResults.Error(403, "Finding is not scoped to your team."));
+        // Enforce strict project-level isolation AND contributor role/grant
+        if (!scope.CanContributeToRepository(repo, user))
+            return (false, ApiResults.Error(403, "Forbidden: finding belongs to a project or scope you cannot modify."));
 
         // Risk acceptance requires SecurityAnalyst or SecurityAdmin
         if (string.Equals(req.Status, FindingStatuses.AcceptedRisk, StringComparison.OrdinalIgnoreCase))
@@ -567,13 +614,13 @@ public static class FindingsAndReportsEndpoints
         if (req.AssignedTeamId.HasValue && req.AssignedTeamId != finding.AssignedTeamId)
             return (false, ApiResults.Error(403, "Only Security Analysts or Security Admins may reassign findings across teams."));
 
-        // Within-team owner reassignment, SLA overrides, or FalsePositive triage require TeamLead
-        if (!user.CanManageTeam(finding.AssignedTeamId.Value))
+        // Within-team owner reassignment, SLA overrides, or FalsePositive triage require Lead access on this project
+        if (!scope.CanManageRepository(repo, user))
         {
             if (req.AssignedUserId.HasValue || req.SlaDueAt.HasValue ||
                 string.Equals(req.Status, FindingStatuses.FalsePositive, StringComparison.OrdinalIgnoreCase))
             {
-                return (false, ApiResults.Error(403, "TeamLead or Security role is required for reassignment or FalsePositive triage."));
+                return (false, ApiResults.Error(403, "TeamLead (with project Lead access) or Security role is required for reassignment or FalsePositive triage."));
             }
         }
 

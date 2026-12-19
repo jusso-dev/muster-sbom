@@ -22,8 +22,14 @@ public static class AdminEndpoints
             return Results.Ok(user.HasGlobalVisibility ? teams : teams.Where(t => user.CanViewTeam(t.Id)).ToList());
         });
 
-        api.MapGet("/users", async (ISbomStore store, CancellationToken ct) =>
-            Results.Ok(await store.ListUsersAsync(ct)));
+        api.MapGet("/users", async (HttpContext ctx, ISbomStore store, CancellationToken ct) =>
+        {
+            var user = ctx.GetCurrentUser()!;
+            var all = await store.ListUsersAsync(ct);
+            if (user.HasGlobalVisibility) return Results.Ok(all);
+            // Non-global TeamLeads only see themselves (prevents enterprise-wide user/email enumeration across teams)
+            return Results.Ok(all.Where(u => u.Id == user.UserId).ToList());
+        }).RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst, AppRoles.TeamLead);
 
         // Connector list visible to Analysts & TeamLeads so they can pick a connector when creating tickets
         api.MapGet("/ticketing-connectors", async (ISbomStore store, CancellationToken ct) =>

@@ -253,6 +253,18 @@ export function RepositoriesPage() {
                       <Download className="h-3 w-3" /> CSV
                     </a>
                     <a
+                      href={api.repositoryVexUrl(detail.summary.id, 'openvex')}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                    >
+                      <Download className="h-3 w-3" /> OpenVEX
+                    </a>
+                    <a
+                      href={api.repositoryVexUrl(detail.summary.id, 'cyclonedx')}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                    >
+                      <Download className="h-3 w-3" /> CycloneDX VEX
+                    </a>
+                    <a
                       href={api.snapshotExportUrl(detail.latestSnapshot.id, 'html')}
                       target="_blank"
                       rel="noreferrer"

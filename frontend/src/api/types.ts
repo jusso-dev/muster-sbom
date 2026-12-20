@@ -324,6 +324,22 @@ export interface AuditLog {
   entityId: string;
   detailsJson: string;
   createdAt: string;
+  prevHash?: string | null;
+  entryHash?: string | null;
+}
+
+export type VexJustification =
+  | 'component_not_present'
+  | 'vulnerable_code_not_present'
+  | 'vulnerable_code_not_in_execute_path'
+  | 'vulnerable_code_cannot_be_controlled_by_adversary'
+  | 'inline_mitigations_already_exist';
+
+export interface FindingVex {
+  justification: VexJustification | string | null;
+  impactStatement: string | null;
+  updatedBy: string;
+  updatedAt: string;
 }
 
 export interface FindingDetail {
@@ -331,6 +347,7 @@ export interface FindingDetail {
   comments: FindingComment[];
   auditTrail: AuditLog[];
   priorityBreakdown: PriorityBreakdown;
+  vex?: FindingVex | null;
 }
 
 export interface SbomReportListItem {
@@ -552,4 +569,140 @@ export interface EmailDispatchLog {
   status: string;
   errorMessage?: string | null;
   sentAt: string;
+}
+
+// ---- Tamper-evident audit log ----
+export interface AuditLogPage {
+  items: AuditLog[];
+  nextBeforeId: number | null;
+}
+
+export interface AuditLogQuery {
+  actor?: string;
+  action?: string;
+  entityType?: string;
+  entityId?: string;
+  from?: string;
+  to?: string;
+  beforeId?: number;
+  limit?: number;
+}
+
+export interface AuditCheckpoint {
+  id: number;
+  lastEntryId: number;
+  headHash: string;
+  entryCount: number;
+  keyId: string;
+  createdAt: string;
+}
+
+export interface AuditIntegrity {
+  valid: boolean;
+  entriesChecked: number;
+  headEntryId: number | null;
+  headHash: string | null;
+  brokenAtEntryId: number | null;
+  problem: string | null;
+  checkpointsChecked: number;
+  latestCheckpoint: AuditCheckpoint | null;
+  verifiedAt: string;
+}
+
+// ---- SIEM forwarding ----
+export type SiemKind = 'Sentinel' | 'Splunk' | 'Webhook';
+export type SiemAuthMode = 'ManagedIdentity' | 'ClientSecret' | 'HecToken' | 'HmacSecret';
+export type AzureCloud = 'Public' | 'USGovernment' | 'China';
+
+export interface SiemDestination {
+  id: string;
+  name: string;
+  kind: SiemKind;
+  endpointUrl: string;
+  authMode: SiemAuthMode;
+  azureCloud: AzureCloud;
+  tenantId?: string | null;
+  clientId?: string | null;
+  dcrImmutableId?: string | null;
+  streamName?: string | null;
+  splunkIndex?: string | null;
+  splunkSourceType?: string | null;
+  hasSecret: boolean;
+  isEnabled: boolean;
+  cursorAuditId: number;
+  eventsDelivered: number;
+  pendingEvents: number;
+  lastDeliveryAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+}
+
+export interface UpsertSiemDestinationRequest {
+  name: string;
+  kind: SiemKind;
+  endpointUrl: string;
+  authMode: SiemAuthMode;
+  azureCloud?: AzureCloud;
+  tenantId?: string | null;
+  clientId?: string | null;
+  dcrImmutableId?: string | null;
+  streamName?: string | null;
+  splunkIndex?: string | null;
+  splunkSourceType?: string | null;
+  secret?: string | null;
+  isEnabled: boolean;
+  startFrom?: 'Now' | 'Beginning';
+}
+
+export interface SiemTestResult {
+  success: boolean;
+  message: string;
+  tokenSource: string | null;
+}
+
+// ---- Session governance ----
+export interface ActiveSession {
+  id: string;
+  userId: string;
+  email: string;
+  displayName: string;
+  authMethod: string;
+  ipAddress?: string | null;
+  userAgent?: string | null;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  idleExpiresAt?: string | null;
+  isCurrent: boolean;
+}
+
+export interface SessionPolicy {
+  idleTimeoutMinutes: number;
+  maxConcurrentSessions: number;
+  absoluteLifetimeHours: number;
+}
+
+// ---- API tokens ----
+export type ApiTokenRole = 'ReadOnly' | 'TeamMember' | 'TeamLead' | 'SecurityAnalyst';
+
+export interface ApiToken {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  userId?: string | null;
+  ownerEmail: string;
+  role: ApiTokenRole | string;
+  teamIds: string[];
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt?: string | null;
+  revokedAt?: string | null;
+  revokedBy?: string | null;
+  state: 'Active' | 'Expired' | 'Revoked';
+}
+
+export interface CreateApiTokenResult {
+  token: ApiToken;
+  secret: string;
 }

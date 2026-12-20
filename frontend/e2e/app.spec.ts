@@ -218,6 +218,152 @@ test.describe('proof of remediation', () => {
   });
 });
 
+test.describe('enterprise controls', () => {
+  test.beforeEach(async ({ page }) => {
+    await mockApi(page, { persona: 'admin' });
+  });
+
+  test('admin verifies the audit chain and pages older entries', async ({ page }) => {
+    await page.goto('/admin');
+    await page.getByRole('tab', { name: 'Audit log' }).click();
+    await expect(page.getByRole('cell', { name: 'siem.destination.created' }).first()).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Export JSONL' })).toHaveAttribute('href', /\/api\/admin\/audit-logs\/export\?format=jsonl/);
+
+    await page.getByRole('button', { name: 'Verify chain' }).click();
+    await expect(page.getByText('Chain intact — 1,240 entries verified, 41 signed checkpoints')).toBeVisible();
+    await expect(page.getByText('muster-audit-2026')).toBeVisible();
+
+    const older = page.waitForRequest((r) => r.url().includes('/api/admin/audit-logs?') && r.url().includes('beforeId=1191'));
+    await page.getByRole('button', { name: 'Load older' }).click();
+    await older;
+    await expect(page.getByRole('button', { name: 'Load older' })).toHaveCount(0);
+
+    await page.getByLabel('Actor').fill('priya');
+    await page.getByRole('button', { name: 'Apply' }).click();
+    await expect(page.getByRole('link', { name: 'Export CSV' })).toHaveAttribute('href', /format=csv&actor=priya/);
+    await expect(page.getByRole('cell', { name: 'alex.rivera@contoso.dev' })).toHaveCount(0);
+  });
+
+  test('admin adds a Sentinel destination with managed identity and tests it', async ({ page }) => {
+    await page.goto('/admin');
+    await page.getByRole('tab', { name: 'SIEM' }).click();
+    await expect(page.getByText('Sentinel (prod)')).toBeVisible();
+    await expect(page.getByText(/HTTP 503 from HEC/)).toBeVisible();
+
+    await page.getByRole('button', { name: 'Test Sentinel (prod)' }).click();
+    await expect(page.getByText('Token source: Azure VM managed identity (IMDS)')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Add destination' }).click();
+    await expect(page.getByLabel('Authentication')).toHaveValue('ManagedIdentity');
+    await expect(page.getByLabel('Client secret')).toHaveCount(0);
+    await expect(page.getByLabel('User-assigned identity client ID')).toBeVisible();
+    await page.getByLabel('Destination name').fill('Sentinel (dr)');
+    await page.getByLabel('Logs ingestion endpoint URL').fill('https://dr-dcr.australiasoutheast-1.ingest.monitor.azure.com');
+    await page.getByLabel('DCR immutable ID').fill('dcr-00000000000000000000000000000abc');
+    await expect(page.getByLabel('Stream name')).toHaveValue('Custom-MusterAudit');
+
+    await page.getByRole('button', { name: 'Sentinel setup' }).click();
+    await expect(page.getByText('Monitoring Metrics Publisher')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Test settings' }).click();
+    await expect(page.getByText('Token source: Azure VM managed identity (IMDS)')).toHaveCount(2);
+
+    await page.getByLabel('Authentication').selectOption('ClientSecret');
+    await expect(page.getByLabel('Client secret')).toBeVisible();
+    await page.getByLabel('Authentication').selectOption('ManagedIdentity');
+
+    const post = page.waitForRequest((r) => r.url().endsWith('/api/admin/siem-destinations') && r.method() === 'POST');
+    await page.getByRole('button', { name: 'Add destination' }).click();
+    const body = (await post).postDataJSON();
+    expect(body).toMatchObject({ kind: 'Sentinel', authMode: 'ManagedIdentity', secret: null, streamName: 'Custom-MusterAudit', startFrom: 'Now', dcrImmutableId: 'dcr-00000000000000000000000000000abc' });
+    await expect(page.getByText("SIEM destination 'Sentinel (dr)' added.")).toBeVisible();
+    await expect(page.getByText('Sentinel (dr)', { exact: true })).toBeVisible();
+  });
+
+  test('admin revokes a session; their own session cannot be revoked here', async ({ page }) => {
+    await page.goto('/admin');
+    await page.getByRole('tab', { name: 'Sessions' }).click();
+    await expect(page.getByText('This session')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Revoke session for alex.rivera@contoso.dev' })).toBeDisabled();
+    await expect(page.getByText('12 hours')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Revoke session for priya.nair@contoso.dev' }).click();
+    await expect(page.getByText('Session for priya.nair@contoso.dev revoked.')).toBeVisible();
+    await expect(page.getByRole('cell', { name: /priya.nair@contoso.dev/ })).toHaveCount(0);
+
+    await page.getByLabel('Idle timeout (minutes)').fill('3');
+    await expect(page.getByRole('button', { name: 'Save policy' })).toBeDisabled();
+    await page.getByLabel('Idle timeout (minutes)').fill('30');
+    const put = page.waitForRequest((r) => r.url().endsWith('/api/admin/session-policy') && r.method() === 'PUT');
+    await page.getByRole('button', { name: 'Save policy' }).click();
+    expect((await put).postDataJSON()).toEqual({ idleTimeoutMinutes: 30, maxConcurrentSessions: 3 });
+  });
+
+  test('admin creates an API token and sees the one-time secret', async ({ page }) => {
+    await page.goto('/admin');
+    await page.getByRole('tab', { name: 'API tokens' }).click();
+    await expect(page.getByText('release-gate pipeline')).toBeVisible();
+    await expect(page.getByText('mst_4k9q2x7d…')).toBeVisible();
+    await expect(page.getByLabel('Token role').locator('option[value="SecurityAdmin"]')).toHaveCount(0);
+
+    await page.getByLabel('Token name').fill('platform sbom export');
+    await page.getByLabel('Token role').selectOption('TeamLead');
+    await expect(page.getByRole('button', { name: 'Create token' })).toBeDisabled();
+    await page.getByLabel('Platform Engineering').check();
+    await page.getByLabel('Token expiry').selectOption('30');
+
+    const post = page.waitForRequest((r) => r.url().endsWith('/api/admin/api-tokens') && r.method() === 'POST');
+    await page.getByRole('button', { name: 'Create token' }).click();
+    expect((await post).postDataJSON()).toEqual({ name: 'platform sbom export', role: 'TeamLead', teamIds: ['t-platform'], expiresInDays: 30 });
+    await expect(page.getByLabel('New API token')).toHaveText('mst_examplesecretvalue');
+    await expect(page.getByText('Copy it now — Muster stores only a hash.')).toBeVisible();
+    await expect(page.getByRole('cell', { name: 'platform sbom export', exact: true })).toBeVisible();
+  });
+
+  test('admin sets a VEX justification on a finding', async ({ page }) => {
+    await page.goto('/vulnerabilities');
+    await page.getByText('CVE-2024-21907').first().click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText('VEX statement', { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel('VEX justification')).toHaveValue('none');
+    await dialog.getByLabel('VEX justification').selectOption('vulnerable_code_not_in_execute_path');
+    await dialog.getByLabel('VEX impact statement').fill('Gateway never deserialises untrusted JSON with TypeNameHandling.');
+    const put = page.waitForRequest((r) => r.url().endsWith('/api/findings/f-0003/vex') && r.method() === 'PUT');
+    await dialog.getByRole('button', { name: 'Save VEX' }).click();
+    expect((await put).postDataJSON()).toEqual({ justification: 'vulnerable_code_not_in_execute_path', impactStatement: 'Gateway never deserialises untrusted JSON with TypeNameHandling.' });
+    await expect(dialog.getByText('VEX statement saved.')).toBeVisible();
+    await expect(dialog.getByText(/Last updated by alex.rivera@contoso.dev/)).toBeVisible();
+  });
+
+  test('repository export bar offers OpenVEX and CycloneDX VEX', async ({ page }) => {
+    await page.goto('/repositories');
+    await expect(page.getByText('Yarp.ReverseProxy').first()).toBeVisible();
+    await expect(page.getByRole('link', { name: 'OpenVEX' })).toHaveAttribute('href', /\/api\/repositories\/r-[a-z]+\/vex\?format=openvex$/);
+    await expect(page.getByRole('link', { name: 'CycloneDX VEX' })).toHaveAttribute('href', /\/api\/repositories\/r-[a-z]+\/vex\?format=cyclonedx$/);
+  });
+});
+
+test.describe('VEX for team leads', () => {
+  test('team lead sees the existing VEX statement and can edit it', async ({ page }) => {
+    await mockApi(page, { persona: 'platform-lead' });
+    await page.goto('/vulnerabilities');
+    await page.getByText('CVE-2024-29041').first().click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByLabel('VEX justification')).toHaveValue('vulnerable_code_not_in_execute_path');
+    await expect(dialog.getByLabel('VEX impact statement')).toHaveValue(/open-redirect handler is unused/);
+  });
+
+  test('team member sees VEX read-only (publishing needs a lead or security role)', async ({ page }) => {
+    await mockApi(page, { persona: 'payments-member' });
+    await page.goto('/vulnerabilities');
+    await page.getByText('CVE-2021-44832').first().click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText('VEX statement', { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel('VEX justification')).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Save VEX' })).toHaveCount(0);
+  });
+});
+
 test.describe('team segmentation', () => {
   test('platform lead only sees CorePlatform data', async ({ page }) => {
     await mockApi(page, { persona: 'platform-lead' });
@@ -248,6 +394,14 @@ test.describe('layout', () => {
       await page.locator('h1').first().waitFor();
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       expect(overflow, `horizontal overflow on ${path}`).toBeLessThanOrEqual(0);
+    }
+    await page.goto('/admin');
+    const settingsTabs: [string, string][] = [['SIEM', 'Sentinel (prod)'], ['Sessions', 'This session'], ['API tokens', 'release-gate pipeline'], ['Audit log', 'Integrity']];
+    for (const [tab, marker] of settingsTabs) {
+      await page.getByRole('tab', { name: tab }).click();
+      await page.getByText(marker, { exact: true }).first().waitFor();
+      const overflow = await page.evaluate(() => Math.max(document.documentElement.scrollWidth, window.innerWidth) - document.documentElement.clientWidth);
+      expect(overflow, `horizontal overflow on settings tab ${tab}`).toBeLessThanOrEqual(0);
     }
   });
 

@@ -75,10 +75,11 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO user_sessions (id, user_id, token_hash, roles_json, team_ids_json, entra_groups_json, saml_name_id, saml_session_index, expires_at)
-            VALUES (@id, @userId, @tokenHash, @roles, @teams, @groups, @nameId, @sessionIndex, @expiresAt)
-            RETURNING id, user_id, token_hash, roles_json::text, team_ids_json::text, entra_groups_json::text, saml_name_id, saml_session_index, expires_at, created_at
+        cmd.CommandText = $"""
+            INSERT INTO user_sessions (id, user_id, token_hash, roles_json, team_ids_json, entra_groups_json, saml_name_id, saml_session_index, expires_at,
+                                       last_seen_at, ip_address, user_agent, auth_method)
+            VALUES (@id, @userId, @tokenHash, @roles, @teams, @groups, @nameId, @sessionIndex, @expiresAt, NOW(), @ip, @ua, @method)
+            RETURNING {SessionColumns}
             """;
         cmd.Parameters.AddWithValue("id", session.Id == Guid.Empty ? Guid.NewGuid() : session.Id);
         cmd.Parameters.AddWithValue("userId", session.UserId);
@@ -89,6 +90,9 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
         cmd.Parameters.AddWithValue("nameId", (object?)session.SamlNameId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("sessionIndex", (object?)session.SamlSessionIndex ?? DBNull.Value);
         cmd.Parameters.AddWithValue("expiresAt", session.ExpiresAt);
+        cmd.Parameters.AddWithValue("ip", (object?)Truncate(session.IpAddress, 64) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("ua", (object?)Truncate(session.UserAgent, 256) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("method", (object?)session.AuthMethod ?? DBNull.Value);
 
         await using var r = await cmd.ExecuteReaderAsync(ct);
         await r.ReadAsync(ct);
@@ -99,9 +103,8 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT s.id, s.user_id, s.token_hash, s.roles_json::text, s.team_ids_json::text, s.entra_groups_json::text,
-                   s.saml_name_id, s.saml_session_index, s.expires_at, s.created_at,
+        cmd.CommandText = $"""
+            SELECT {SessionColumnsS},
                    u.id, u.entra_oid, u.email, u.display_name, u.created_at, u.last_login_at
             FROM user_sessions s
             JOIN users u ON u.id = s.user_id
@@ -111,8 +114,86 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
         await using var r = await cmd.ExecuteReaderAsync(ct);
         if (!await r.ReadAsync(ct)) return null;
         var session = ReadSession(r, 0);
-        var user = ReadUser(r, 10);
+        var user = ReadUser(r, SessionColumnCount);
         return (session, user);
+    }
+
+    private const int SessionColumnCount = 14;
+    private const string SessionColumns =
+        "id, user_id, token_hash, roles_json::text, team_ids_json::text, entra_groups_json::text, saml_name_id, saml_session_index, " +
+        "expires_at, created_at, last_seen_at, ip_address, user_agent, auth_method";
+    private const string SessionColumnsS =
+        "s.id, s.user_id, s.token_hash, s.roles_json::text, s.team_ids_json::text, s.entra_groups_json::text, s.saml_name_id, s.saml_session_index, " +
+        "s.expires_at, s.created_at, s.last_seen_at, s.ip_address, s.user_agent, s.auth_method";
+
+    private static string? Truncate(string? v, int max) => v is null ? null : v.Length <= max ? v : v[..max];
+
+    public async Task TouchSessionAsync(Guid sessionId, DateTimeOffset at, CancellationToken ct = default)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE user_sessions SET last_seen_at = GREATEST(last_seen_at, @at) WHERE id = @id";
+        cmd.Parameters.AddWithValue("id", sessionId);
+        cmd.Parameters.AddWithValue("at", at);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<(UserSessionRecord Session, UserRecord User)>> ListActiveSessionsAsync(CancellationToken ct = default)
+    {
+        var list = new List<(UserSessionRecord, UserRecord)>();
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT {SessionColumnsS},
+                   u.id, u.entra_oid, u.email, u.display_name, u.created_at, u.last_login_at
+            FROM user_sessions s JOIN users u ON u.id = s.user_id
+            WHERE s.expires_at > NOW()
+            ORDER BY s.last_seen_at DESC
+            """;
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct)) list.Add((ReadSession(r, 0), ReadUser(r, SessionColumnCount)));
+        return list;
+    }
+
+    public async Task<UserSessionRecord?> GetSessionByIdAsync(Guid sessionId, CancellationToken ct = default)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT {SessionColumns} FROM user_sessions WHERE id = @id";
+        cmd.Parameters.AddWithValue("id", sessionId);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        return await r.ReadAsync(ct) ? ReadSession(r) : null;
+    }
+
+    public async Task DeleteSessionByIdAsync(Guid sessionId, CancellationToken ct = default)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM user_sessions WHERE id = @id";
+        cmd.Parameters.AddWithValue("id", sessionId);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<int> DeleteSessionsForUserAsync(Guid userId, CancellationToken ct = default)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM user_sessions WHERE user_id = @uid";
+        cmd.Parameters.AddWithValue("uid", userId);
+        return await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<int> TrimUserSessionsAsync(Guid userId, int keep, CancellationToken ct = default)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            DELETE FROM user_sessions WHERE user_id = @uid AND id NOT IN
+                (SELECT id FROM user_sessions WHERE user_id = @uid ORDER BY created_at DESC, id LIMIT @keep)
+            """;
+        cmd.Parameters.AddWithValue("uid", userId);
+        cmd.Parameters.AddWithValue("keep", Math.Max(0, keep));
+        return await cmd.ExecuteNonQueryAsync(ct);
     }
 
     public async Task DeleteSessionByTokenHashAsync(string tokenHash, CancellationToken ct = default)
@@ -397,7 +478,11 @@ public sealed partial class PostgresSbomStore(NpgsqlDataSource dataSource) : ISb
         r.IsDBNull(offset + 6) ? null : r.GetString(offset + 6),
         r.IsDBNull(offset + 7) ? null : r.GetString(offset + 7),
         r.GetFieldValue<DateTimeOffset>(offset + 8),
-        r.GetFieldValue<DateTimeOffset>(offset + 9));
+        r.GetFieldValue<DateTimeOffset>(offset + 9),
+        r.GetFieldValue<DateTimeOffset>(offset + 10),
+        r.IsDBNull(offset + 11) ? null : r.GetString(offset + 11),
+        r.IsDBNull(offset + 12) ? null : r.GetString(offset + 12),
+        r.IsDBNull(offset + 13) ? null : r.GetString(offset + 13));
 
     private static TeamRecord ReadTeam(NpgsqlDataReader r) => new(
         r.GetGuid(0), r.GetString(1), r.GetString(2), r.GetString(3),

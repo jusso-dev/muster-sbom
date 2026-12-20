@@ -60,6 +60,9 @@ public sealed class ApiIntegrationAndRbacTests
         builder.Services.AddSingleton<IEntraGroupOverageClient, EntraGroupOverageClient>();
         builder.Services.AddSingleton<AuthSessionService>();
         builder.Services.AddSingleton<ProjectAccessResolver>();
+        builder.Services.AddSingleton<SbomTracker.Api.Services.Audit.AuditChainService>();
+        builder.Services.AddSingleton<SbomTracker.Api.Services.Siem.AzureMonitorTokenProvider>();
+        builder.Services.AddSingleton<SbomTracker.Api.Services.Siem.SiemForwarder>();
         builder.Services.AddSingleton<SbomTracker.Api.Services.GitHub.GitHubSourceClient>();
         builder.Services.AddSingleton<AzureDevOpsClient>();
         builder.Services.AddSingleton<ISbomGenerator, BuiltInManifestSbomGenerator>();
@@ -82,22 +85,13 @@ public sealed class ApiIntegrationAndRbacTests
         builder.Services.AddSingleton<IThreatIntelFeed>(sp => sp.GetRequiredService<ConfigurableJsonThreatIntelFeed>());
 
         var app = builder.Build();
-        app.Use(async (ctx, next) =>
-        {
-            var svc = ctx.RequestServices.GetRequiredService<AuthSessionService>();
-            var token = svc.ExtractTokenFromRequest(ctx.Request);
-            if (!string.IsNullOrWhiteSpace(token))
-            {
-                var u = await svc.ValidateSessionTokenAsync(token, ctx.RequestAborted);
-                if (u is not null) ctx.Items[AuthSessionService.HttpContextUserKey] = u;
-            }
-            await next();
-        });
+        app.UseMusterAuthentication();
         app.MapAuthEndpoints();
         app.MapInventoryEndpoints();
         app.MapFindingsAndReportsEndpoints();
         app.MapAdminEndpoints();
         app.MapSchedulerEndpoints();
+        app.MapEnterpriseEndpoints();
 
         await app.StartAsync();
         return (app, app.GetTestClient(), store);

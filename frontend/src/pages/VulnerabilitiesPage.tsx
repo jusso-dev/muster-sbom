@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   ShieldCheck,
   CheckSquare,
+  FileCheck2,
 } from 'lucide-react';
 import { api } from '@/api/client';
 import type {
@@ -38,6 +39,14 @@ import {
   statusBadgeClass,
   safeHref,
 } from '@/lib/utils';
+
+const VEX_JUSTIFICATIONS: { value: string; label: string }[] = [
+  { value: 'component_not_present', label: 'Component not present' },
+  { value: 'vulnerable_code_not_present', label: 'Vulnerable code not present' },
+  { value: 'vulnerable_code_not_in_execute_path', label: 'Vulnerable code not in execute path' },
+  { value: 'vulnerable_code_cannot_be_controlled_by_adversary', label: 'Vulnerable code cannot be controlled by adversary' },
+  { value: 'inline_mitigations_already_exist', label: 'Inline mitigations already exist' },
+];
 
 const STATUSES = ['New', 'Assigned', 'InProgress', 'Mitigated', 'AcceptedRisk', 'FalsePositive', 'Resolved'];
 
@@ -81,6 +90,10 @@ export function VulnerabilitiesPage() {
   const [riskReason, setRiskReason] = useState('');
   const [riskExpires, setRiskExpires] = useState('');
   const [commentBody, setCommentBody] = useState('');
+  const [vexJustification, setVexJustification] = useState('none');
+  const [vexImpact, setVexImpact] = useState('');
+  const [vexMessage, setVexMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [vexSaving, setVexSaving] = useState(false);
   const [ticketConnectorId, setTicketConnectorId] = useState('');
   const [message, setMessage] = useState<string | null>(null);
 
@@ -129,6 +142,9 @@ export function VulnerabilitiesPage() {
     const d = await api.getFinding(id);
     setDetail(d);
     setTriageStatus(d.finding.status);
+    setVexJustification(d.vex?.justification || 'none');
+    setVexImpact(d.vex?.impactStatement ?? '');
+    setVexMessage(null);
     setRiskReason(d.finding.riskAcceptanceReason ?? '');
     setRiskExpires(
       d.finding.riskExpiresAt
@@ -154,6 +170,24 @@ export function VulnerabilitiesPage() {
       await loadFindings();
     } catch (e) {
       setMessage(e instanceof Error ? e.message : 'Update failed');
+    }
+  };
+
+  const handleSaveVex = async () => {
+    if (!detail) return;
+    setVexSaving(true);
+    setVexMessage(null);
+    try {
+      const v = await api.updateFindingVex(detail.finding.id, {
+        justification: vexJustification === 'none' ? null : vexJustification,
+        impactStatement: vexImpact.trim() || null,
+      });
+      setDetail({ ...detail, vex: v });
+      setVexMessage({ ok: true, text: 'VEX statement saved.' });
+    } catch (e) {
+      setVexMessage({ ok: false, text: e instanceof Error ? e.message : 'Could not save the VEX statement' });
+    } finally {
+      setVexSaving(false);
     }
   };
 
@@ -696,6 +730,58 @@ export function VulnerabilitiesPage() {
                 )}
               </Card>
             )}
+
+            {/* VEX statement */}
+            <Card className="p-4 space-y-3">
+              <div className="text-xs font-semibold uppercase text-slate-400 flex items-center gap-1.5">
+                <FileCheck2 className="h-4 w-4 text-slate-500" aria-hidden="true" /> VEX statement
+              </div>
+              <p className="text-[11px] leading-relaxed text-slate-500">
+                A justification is required to publish a False Positive or Accepted Risk finding as <span className="font-mono text-slate-300">not_affected</span> in VEX exports.
+              </p>
+              {canManageTeam ? (
+                <>
+                  <label className="block space-y-1 text-xs">
+                    <span className="text-slate-400">Justification</span>
+                    <Select aria-label="VEX justification" value={vexJustification} onChange={(e) => setVexJustification(e.target.value)}>
+                      <option value="none">None</option>
+                      {VEX_JUSTIFICATIONS.map((j) => (
+                        <option key={j.value} value={j.value}>{j.label}</option>
+                      ))}
+                    </Select>
+                  </label>
+                  <label className="block space-y-1 text-xs">
+                    <span className="text-slate-400">Impact statement</span>
+                    <Textarea
+                      aria-label="VEX impact statement"
+                      rows={2}
+                      placeholder="e.g. The vulnerable parser is never called; we only use the JSON serialiser."
+                      value={vexImpact}
+                      onChange={(e) => setVexImpact(e.target.value)}
+                    />
+                  </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500">
+                      {detail.vex ? `Last updated by ${detail.vex.updatedBy} · ${formatDateTime(detail.vex.updatedAt)}` : 'No VEX statement yet.'}
+                    </span>
+                    <Button size="sm" disabled={vexSaving} onClick={() => void handleSaveVex()}>
+                      {vexSaving ? 'Saving…' : 'Save VEX'}
+                    </Button>
+                  </div>
+                  {vexMessage && (
+                    <p role="status" className={`text-xs ${vexMessage.ok ? 'text-emerald-300' : 'text-red-300'}`}>{vexMessage.text}</p>
+                  )}
+                </>
+              ) : detail.vex?.justification ? (
+                <div className="text-xs text-slate-300">
+                  <div className="font-medium">{VEX_JUSTIFICATIONS.find((j) => j.value === detail.vex?.justification)?.label ?? detail.vex.justification}</div>
+                  {detail.vex.impactStatement && <p className="mt-1 text-slate-400">{detail.vex.impactStatement}</p>}
+                  <div className="mt-1 text-[11px] text-slate-500">By {detail.vex.updatedBy} · {formatDateTime(detail.vex.updatedAt)}</div>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">No VEX statement yet.</p>
+              )}
+            </Card>
 
             {/* Ticketing Actions */}
             {canManageTeam && (

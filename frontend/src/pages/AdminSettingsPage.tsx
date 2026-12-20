@@ -13,11 +13,13 @@ import {
   FolderLock,
   Mail,
   CalendarClock,
+  Radar,
+  MonitorSmartphone,
+  KeyRound,
 } from 'lucide-react';
 import { api } from '@/api/client';
 import type {
   AcsEmailSettings,
-  AuditLog,
   AutoTicketRule,
   AzureDevOpsOrg,
   EmailDispatchLog,
@@ -36,10 +38,14 @@ import { ProjectAccessTab } from '@/components/admin/ProjectAccessTab';
 import { AcsEmailTemplatesTab } from '@/components/admin/AcsEmailTemplatesTab';
 import { SchedulesTab } from '@/components/admin/SchedulesTab';
 import { CveSourcesTab } from '@/components/admin/CveSourcesTab';
+import { AuditLogTab } from '@/components/admin/AuditLogTab';
+import { SiemTab } from '@/components/admin/SiemTab';
+import { SessionsTab } from '@/components/admin/SessionsTab';
+import { ApiTokensTab } from '@/components/admin/ApiTokensTab';
 import { useAuth } from '@/auth/AuthContext';
 import { formatDateTime } from '@/lib/utils';
 
-type Tab = 'saml' | 'projects' | 'teams' | 'azdo' | 'feeds' | 'schedules' | 'acs' | 'ticketing' | 'notifications' | 'audit';
+type Tab = 'saml' | 'projects' | 'teams' | 'azdo' | 'feeds' | 'schedules' | 'acs' | 'ticketing' | 'notifications' | 'siem' | 'sessions' | 'tokens' | 'audit';
 
 export function AdminSettingsPage() {
   const { isSecurityAdmin } = useAuth();
@@ -55,7 +61,6 @@ export function AdminSettingsPage() {
   const [connectors, setConnectors] = useState<TicketingConnector[]>([]);
   const [autoRules, setAutoRules] = useState<AutoTicketRule[]>([]);
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
-  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [acsSettings, setAcsSettings] = useState<AcsEmailSettings | null>(null);
@@ -89,7 +94,7 @@ export function AdminSettingsPage() {
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [s, m, t, o, f, c, ar, ch, al, prj, usrs, acs, tpls, elogs] = await Promise.all([
+      const [s, m, t, o, f, c, ar, ch, prj, usrs, acs, tpls, elogs] = await Promise.all([
         api.getSamlSettings(),
         api.listGroupMappings(),
         api.listTeams(),
@@ -98,7 +103,6 @@ export function AdminSettingsPage() {
         api.listAdminConnectors(),
         api.listAutoTicketRules(),
         api.listNotificationChannels(),
-        api.listAuditLogs(),
         api.listAdminProjects(),
         api.listUsers(),
         api.getAcsEmailSettings(),
@@ -113,7 +117,6 @@ export function AdminSettingsPage() {
       setConnectors(c);
       setAutoRules(ar);
       setChannels(ch);
-      setAuditLogs(al);
       setProjects(prj);
       setUsers(usrs);
       setAcsSettings(acs);
@@ -150,7 +153,10 @@ export function AdminSettingsPage() {
     { key: 'schedules', label: 'Schedules', icon: CalendarClock },
     { key: 'ticketing', label: 'ServiceNow & Jira', icon: Ticket },
     { key: 'notifications', label: 'Webhooks & Chat', icon: Bell },
-    { key: 'audit', label: 'Audit Log', icon: History },
+    { key: 'siem', label: 'SIEM', icon: Radar },
+    { key: 'sessions', label: 'Sessions', icon: MonitorSmartphone },
+    { key: 'tokens', label: 'API tokens', icon: KeyRound },
+    { key: 'audit', label: 'Audit log', icon: History },
   ];
 
   if (loading) return <Spinner label="Loading admin configuration..." />;
@@ -714,36 +720,17 @@ export function AdminSettingsPage() {
         </div>
       )}
 
-      {/* Audit Log */}
-      {tab === 'audit' && (
-        <Card className="p-5">
-          <h2 className="text-sm font-semibold text-white mb-3">Security & Remediation Audit Trail</h2>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 text-slate-400 uppercase">
-                <tr>
-                  <th className="py-2 pr-3">Time</th>
-                  <th className="py-2 pr-3">Actor</th>
-                  <th className="py-2 pr-3">Action</th>
-                  <th className="py-2 pr-3">Entity</th>
-                  <th className="py-2">Details</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60">
-                {auditLogs.map((a) => (
-                  <tr key={a.id}>
-                    <td className="py-2 pr-3 text-slate-400">{formatDateTime(a.createdAt)}</td>
-                    <td className="py-2 pr-3 text-slate-200">{a.actorEmail}</td>
-                    <td className="py-2 pr-3 font-semibold text-indigo-300">{a.action}</td>
-                    <td className="py-2 pr-3 text-slate-400">{a.entityType}</td>
-                    <td className="py-2 font-mono text-[11px] text-slate-500">{a.detailsJson}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      )}
+      {/* SIEM forwarding (Sentinel, Splunk, signed webhook) */}
+      {tab === 'siem' && <SiemTab notify={notify} />}
+
+      {/* Session governance */}
+      {tab === 'sessions' && <SessionsTab notify={notify} />}
+
+      {/* API tokens */}
+      {tab === 'tokens' && <ApiTokensTab teams={teams} notify={notify} />}
+
+      {/* Tamper-evident audit log */}
+      {tab === 'audit' && <AuditLogTab canCheckpoint={isSecurityAdmin} notify={notify} />}
     </div>
   );
 }

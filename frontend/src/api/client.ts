@@ -1,7 +1,19 @@
 import type {
   AcsEmailSettings,
-  AuditLog,
+  ActiveSession,
+  ApiToken,
+  ApiTokenRole,
+  AuditCheckpoint,
+  AuditIntegrity,
+  AuditLogPage,
+  AuditLogQuery,
   AuthConfig,
+  CreateApiTokenResult,
+  FindingVex,
+  SessionPolicy,
+  SiemDestination,
+  SiemTestResult,
+  UpsertSiemDestinationRequest,
   AutoTicketRule,
   AzureDevOpsOrg,
   CveSourceTestResult,
@@ -298,5 +310,47 @@ export const api = {
     request<NotificationChannel>('/api/admin/notification-channels', { method: 'POST', body: JSON.stringify(payload) }),
   deleteNotificationChannel: (id: string) => request('/api/admin/notification-channels/' + id, { method: 'DELETE' }),
 
-  listAuditLogs: () => request<AuditLog[]>('/api/admin/audit-logs'),
+  // Tamper-evident audit log
+  listAuditLogs: (params?: AuditLogQuery) =>
+    request<AuditLogPage>(`/api/admin/audit-logs${buildQuery({ ...(params ?? {}) })}`),
+  auditLogExportUrl: (format: 'jsonl' | 'csv', params?: Pick<AuditLogQuery, 'actor' | 'action' | 'entityType' | 'from' | 'to'>) =>
+    `/api/admin/audit-logs/export${buildQuery({ format, ...(params ?? {}) })}`,
+  verifyAuditChain: () => request<AuditIntegrity>('/api/admin/audit-logs/verify'),
+  createAuditCheckpoint: () =>
+    request<AuditCheckpoint | { status: string; message: string }>('/api/admin/audit-logs/checkpoint', { method: 'POST' }),
+
+  // SIEM forwarding
+  listSiemDestinations: () => request<SiemDestination[]>('/api/admin/siem-destinations'),
+  createSiemDestination: (payload: UpsertSiemDestinationRequest) =>
+    request<SiemDestination>('/api/admin/siem-destinations', { method: 'POST', body: JSON.stringify(payload) }),
+  updateSiemDestination: (id: string, payload: UpsertSiemDestinationRequest) =>
+    request<SiemDestination>(`/api/admin/siem-destinations/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteSiemDestination: (id: string) => request(`/api/admin/siem-destinations/${id}`, { method: 'DELETE' }),
+  testSiemDestination: (id: string) =>
+    request<SiemTestResult>(`/api/admin/siem-destinations/${id}/test`, { method: 'POST' }),
+  testSiemSettings: (payload: UpsertSiemDestinationRequest) =>
+    request<SiemTestResult>('/api/admin/siem-destinations/test', { method: 'POST', body: JSON.stringify(payload) }),
+  sendSiemNow: (id: string) =>
+    request<{ status: string; message: string }>(`/api/admin/siem-destinations/${id}/send-now`, { method: 'POST' }),
+
+  // Session governance
+  listSessions: () => request<ActiveSession[]>('/api/admin/sessions'),
+  revokeSession: (id: string) => request(`/api/admin/sessions/${id}`, { method: 'DELETE' }),
+  revokeUserSessions: (userId: string) =>
+    request<{ status: string; message: string }>(`/api/admin/users/${userId}/revoke-sessions`, { method: 'POST' }),
+  getSessionPolicy: () => request<SessionPolicy>('/api/admin/session-policy'),
+  updateSessionPolicy: (payload: { idleTimeoutMinutes?: number; maxConcurrentSessions?: number }) =>
+    request<SessionPolicy>('/api/admin/session-policy', { method: 'PUT', body: JSON.stringify(payload) }),
+
+  // API tokens
+  listApiTokens: () => request<ApiToken[]>('/api/admin/api-tokens'),
+  createApiToken: (payload: { name: string; role: ApiTokenRole; teamIds: string[]; expiresInDays: number }) =>
+    request<CreateApiTokenResult>('/api/admin/api-tokens', { method: 'POST', body: JSON.stringify(payload) }),
+  revokeApiToken: (id: string) =>
+    request<{ status: string; message: string }>(`/api/admin/api-tokens/${id}/revoke`, { method: 'POST' }),
+
+  // VEX
+  updateFindingVex: (id: string, payload: { justification: string | null; impactStatement: string | null }) =>
+    request<FindingVex>(`/api/findings/${id}/vex`, { method: 'PUT', body: JSON.stringify(payload) }),
+  repositoryVexUrl: (repoId: string, format: 'openvex' | 'cyclonedx') => `/api/repositories/${repoId}/vex?format=${format}`,
 };

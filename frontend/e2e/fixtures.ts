@@ -244,6 +244,52 @@ const mttrSettings = (mode: string) => ({
   ],
 });
 
+// ---- Enterprise controls: tamper-evident audit log, SIEM, sessions, API tokens, VEX ----
+const hex = (seed: number) => Array.from({ length: 64 }, (_, i) => '0123456789abcdef'[(seed * 7 + i * 13 + ((seed * i) % 11)) % 16]).join('');
+const auditActions: [string, string, string, string][] = [
+  ['alex.rivera@contoso.dev', 'siem.destination.created', 'siem_destination', 'siem-sentinel'],
+  ['priya.nair@contoso.dev', 'finding.status_changed', 'finding', 'f-0004'],
+  ['alex.rivera@contoso.dev', 'api_token.created', 'api_token', 'tok-ci'],
+  ['scheduler', 'finding.verified', 'finding', 'f-0008'],
+  ['alex.rivera@contoso.dev', 'session_policy.updated', 'session_policy', 'global'],
+  ['sam.okafor@contoso.dev', 'comment.added', 'finding', 'f-0002'],
+  ['alex.rivera@contoso.dev', 'report.assigned', 'report', 'rep-r-edge'],
+  ['alex.rivera@contoso.dev', 'auth.login', 'user', 'u-admin'],
+];
+const auditEntries = Array.from({ length: 60 }, (_, i) => {
+  const id = 1240 - i;
+  const [actorEmail, action, entityType, entityId] = auditActions[i % auditActions.length];
+  return {
+    id, actorId: actorEmail === 'scheduler' ? null : 'u-x', actorEmail, action, entityType, entityId,
+    detailsJson: JSON.stringify({ via: i % 3 === 0 ? 'api' : 'ui' }), createdAt: daysAgo(i * 0.15),
+    prevHash: hex(id - 1), entryHash: hex(id),
+  };
+});
+const latestCheckpoint = { id: 41, lastEntryId: 1236, headHash: hex(1236), entryCount: 1236, keyId: 'muster-audit-2026', createdAt: daysAgo(0.03) };
+
+type SiemDest = Record<string, unknown> & { id: string; name: string };
+let siemDestinations: SiemDest[] = [];
+const freshSiem = (): SiemDest[] => [
+  { id: 'siem-sentinel', name: 'Sentinel (prod)', kind: 'Sentinel', endpointUrl: 'https://muster-dcr-x1y2.australiaeast-1.ingest.monitor.azure.com', authMode: 'ManagedIdentity', azureCloud: 'Public', tenantId: null, clientId: null, dcrImmutableId: 'dcr-4f1c0e2b9a7d4c3e8f6a5b4c3d2e1f00', streamName: 'Custom-MusterAudit', splunkIndex: null, splunkSourceType: null, hasSecret: false, isEnabled: true, cursorAuditId: 1238, eventsDelivered: 1238, pendingEvents: 2, lastDeliveryAt: daysAgo(0.002), lastError: null, createdAt: daysAgo(14) },
+  { id: 'siem-splunk', name: 'Splunk Cloud', kind: 'Splunk', endpointUrl: 'https://contoso.splunkcloud.com:8088/services/collector/event', authMode: 'HecToken', azureCloud: 'Public', tenantId: null, clientId: null, dcrImmutableId: null, streamName: null, splunkIndex: 'security', splunkSourceType: 'muster:audit', hasSecret: true, isEnabled: true, cursorAuditId: 1190, eventsDelivered: 1190, pendingEvents: 50, lastDeliveryAt: daysAgo(0.4), lastError: 'HTTP 503 from HEC: server is busy. Retrying with backoff.', createdAt: daysAgo(30) },
+];
+
+let sessionList: Record<string, unknown>[] = [];
+const freshSessions = () => [
+  { id: 'sess-1', userId: 'u-admin', email: 'alex.rivera@contoso.dev', displayName: 'Alex Rivera', authMethod: 'SAML', ipAddress: '203.0.113.24', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.15 Safari/605.1.15', createdAt: daysAgo(0.2), lastSeenAt: daysAgo(0.001), expiresAt: daysAhead(0.3), idleExpiresAt: daysAhead(0.02), isCurrent: true },
+  { id: 'sess-2', userId: 'u-lead', email: 'priya.nair@contoso.dev', displayName: 'Priya Nair', authMethod: 'SAML', ipAddress: '198.51.100.7', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0 Safari/537.36 Edg/132.0', createdAt: daysAgo(0.1), lastSeenAt: daysAgo(0.01), expiresAt: daysAhead(0.4), idleExpiresAt: daysAhead(0.01), isCurrent: false },
+  { id: 'sess-3', userId: 'u-member', email: 'sam.okafor@contoso.dev', displayName: 'Sam Okafor', authMethod: 'SAML', ipAddress: '192.0.2.55', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148', createdAt: daysAgo(0.3), lastSeenAt: daysAgo(0.05), expiresAt: daysAhead(0.2), idleExpiresAt: daysAhead(0.005), isCurrent: false },
+];
+let sessionPolicy = { idleTimeoutMinutes: 60, maxConcurrentSessions: 3, absoluteLifetimeHours: 12 };
+
+let apiTokens: Record<string, unknown>[] = [];
+const freshTokens = () => [
+  { id: 'tok-ci', name: 'release-gate pipeline', tokenPrefix: 'mst_4k9q2x7d', userId: null, ownerEmail: 'alex.rivera@contoso.dev', role: 'ReadOnly', teamIds: [], createdBy: 'alex.rivera@contoso.dev', createdAt: daysAgo(20), expiresAt: daysAhead(70), lastUsedAt: daysAgo(0.1), revokedAt: null, revokedBy: null, state: 'Active' },
+  { id: 'tok-pay', name: 'payments nightly export', tokenPrefix: 'mst_p8m3v1ra', userId: null, ownerEmail: 'priya.nair@contoso.dev', role: 'TeamMember', teamIds: ['t-payments'], createdBy: 'alex.rivera@contoso.dev', createdAt: daysAgo(200), expiresAt: daysAgo(10), lastUsedAt: daysAgo(11), revokedAt: null, revokedBy: null, state: 'Expired' },
+];
+
+let vexByFinding: Record<string, { justification: string | null; impactStatement: string | null; updatedBy: string; updatedAt: string }> = {};
+
 const json = (route: Route, body: unknown, status = 200) =>
   route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
@@ -258,6 +304,11 @@ export async function mockApi(page: Page, opts: { persona?: Persona | null } = {
   mttrMode = 'EarliestOfDisclosedOrFound';
   verificationPolicy = 'RescanOrAdmin';
   overrides = {};
+  siemDestinations = freshSiem();
+  sessionList = freshSessions();
+  sessionPolicy = { idleTimeoutMinutes: 60, maxConcurrentSessions: 3, absoluteLifetimeHours: 12 };
+  apiTokens = freshTokens();
+  vexByFinding = { 'f-0005': { justification: 'vulnerable_code_not_in_execute_path', impactStatement: 'The admin UI only serves static files; the open-redirect handler is unused.', updatedBy: 'priya.nair@contoso.dev', updatedAt: daysAgo(2) } };
   let persona: Persona | null = opts.persona ?? null;
   const keyToPersona: Record<string, Persona> = { 'security-admin': 'admin', 'platform-lead': 'platform-lead', 'payments-member': 'payments-member' };
 
@@ -311,6 +362,14 @@ export async function mockApi(page: Page, opts: { persona?: Persona | null } = {
         : { verificationState: 'Rejected', verificationMethod: 'AdminConfirmed', verifiedBy: personas[p].email, verifiedAt: now.toISOString(), verificationNote: body.note, status: 'InProgress' });
       return json(route, { status: body.approve ? 'Verified' : 'Rejected', message: body.approve ? 'Fix verified. It now counts towards MTTR.' : 'Fix rejected and the finding reopened.' });
     }
+    const vexMatch = path.match(/^\/api\/findings\/([^/]+)\/vex$/);
+    if (vexMatch && method === 'PUT') {
+      if (!visibleFindings(p).some((x) => x.id === vexMatch[1])) return json(route, { error: 'Forbidden' }, 403);
+      const body = route.request().postDataJSON() as { justification: string | null; impactStatement: string | null };
+      const v = { justification: body.justification, impactStatement: body.impactStatement, updatedBy: personas[p].email, updatedAt: now.toISOString() };
+      vexByFinding[vexMatch[1]] = v;
+      return json(route, v);
+    }
     const findingMatch = path.match(/^\/api\/findings\/([^/]+)$/);
     if (findingMatch && method === 'GET') {
       const f = visibleFindings(p).find((x) => x.id === findingMatch[1]);
@@ -319,6 +378,7 @@ export async function mockApi(page: Page, opts: { persona?: Persona | null } = {
         finding: f, comments: [{ id: 'cm1', findingId: f.id, reportId: null, authorId: 'u-lead', authorName: 'Priya Nair', body: 'Upgrade PR is open; rolling out with the next release train.', createdAt: daysAgo(1) }],
         auditTrail: [{ id: 1, actorId: 'u-admin', actorEmail: 'alex.rivera@contoso.dev', action: 'finding.assigned', entityType: 'finding', entityId: f.id, detailsJson: '{}', createdAt: daysAgo(2) }],
         priorityBreakdown: { totalScore: f.priorityScore, severityPoints: 30, kevPoints: f.isKev ? 25 : 0, ransomwarePoints: 0, pwnWatchPoints: f.pwnWatchActive ? 5 : 0, cveNowPoints: f.cveNowActive ? 3 : 0, epssPoints: Math.round(f.epssScore * 10), directDependencyPoints: 3 },
+        vex: vexByFinding[f.id] ?? null,
       });
     }
     if (path === '/api/reports') return json(route, report(p));
@@ -352,8 +412,99 @@ export async function mockApi(page: Page, opts: { persona?: Persona | null } = {
         '/api/admin/ticketing-connectors': [],
         '/api/admin/auto-ticket-rules': [],
         '/api/admin/notification-channels': [],
-        '/api/admin/audit-logs': [],
       };
+      if (path === '/api/admin/audit-logs' && method === 'GET') {
+        const q = url.searchParams;
+        const limit = Number(q.get('limit') ?? 50);
+        const beforeId = q.get('beforeId') ? Number(q.get('beforeId')) : Infinity;
+        const actor = q.get('actor')?.toLowerCase();
+        const action = q.get('action')?.toLowerCase();
+        const entityType = q.get('entityType')?.toLowerCase();
+        const matching = auditEntries.filter((a) => a.id < beforeId
+          && (!actor || a.actorEmail.toLowerCase().includes(actor))
+          && (!action || a.action.toLowerCase().includes(action))
+          && (!entityType || a.entityType.toLowerCase() === entityType));
+        const items = matching.slice(0, limit);
+        return json(route, { items, nextBeforeId: matching.length > limit ? items[items.length - 1].id : null });
+      }
+      if (path === '/api/admin/audit-logs/verify') {
+        return json(route, { valid: true, entriesChecked: 1240, headEntryId: 1240, headHash: hex(1240), brokenAtEntryId: null, problem: null, checkpointsChecked: 41, latestCheckpoint, verifiedAt: now.toISOString() });
+      }
+      if (path === '/api/admin/audit-logs/checkpoint' && method === 'POST') {
+        return json(route, { id: 42, lastEntryId: 1240, headHash: hex(1240), entryCount: 1240, keyId: 'muster-audit-2026', createdAt: now.toISOString() });
+      }
+
+      if (path === '/api/admin/siem-destinations' && method === 'GET') return json(route, siemDestinations);
+      if (path === '/api/admin/siem-destinations/test' && method === 'POST') {
+        const b = route.request().postDataJSON() as { kind: string; authMode: string };
+        const tokenSource = b.kind === 'Sentinel' ? (b.authMode === 'ManagedIdentity' ? 'Azure VM managed identity (IMDS)' : 'Entra app registration (client secret)') : null;
+        return json(route, { success: true, message: 'Sent a test event; the destination accepted it (HTTP 204).', tokenSource });
+      }
+      if (path === '/api/admin/siem-destinations' && method === 'POST') {
+        const b = route.request().postDataJSON() as Record<string, unknown>;
+        const d: SiemDest = { id: `siem-${siemDestinations.length + 1}`, name: String(b.name), ...b, secret: undefined, hasSecret: Boolean(b.secret), cursorAuditId: b.startFrom === 'Beginning' ? 0 : 1240, eventsDelivered: 0, pendingEvents: b.startFrom === 'Beginning' ? 1240 : 0, lastDeliveryAt: null, lastError: null, createdAt: now.toISOString() };
+        siemDestinations.push(d);
+        return json(route, d);
+      }
+      const siemTest = path.match(/^\/api\/admin\/siem-destinations\/([^/]+)\/test$/);
+      if (siemTest && method === 'POST') {
+        const d = siemDestinations.find((x) => x.id === siemTest[1]);
+        if (!d) return json(route, { error: 'Not found' }, 404);
+        return json(route, d.kind === 'Sentinel'
+          ? { success: true, message: 'Sent a test event to Custom-MusterAudit (HTTP 204).', tokenSource: d.authMode === 'ManagedIdentity' ? 'Azure VM managed identity (IMDS)' : 'Entra app registration (client secret)' }
+          : { success: false, message: 'HEC returned HTTP 403: invalid token.', tokenSource: null });
+      }
+      const siemSend = path.match(/^\/api\/admin\/siem-destinations\/([^/]+)\/send-now$/);
+      if (siemSend && method === 'POST') return json(route, { status: 'Queued', message: 'Delivery will start within a few seconds.' }, 202);
+      const siemOne = path.match(/^\/api\/admin\/siem-destinations\/([^/]+)$/);
+      if (siemOne && method === 'PUT') {
+        const d = siemDestinations.find((x) => x.id === siemOne[1]);
+        if (!d) return json(route, { error: 'Not found' }, 404);
+        const b = route.request().postDataJSON() as Record<string, unknown>;
+        Object.assign(d, b, { secret: undefined, hasSecret: Boolean(b.secret) || d.hasSecret });
+        return json(route, d);
+      }
+      if (siemOne && method === 'DELETE') {
+        siemDestinations = siemDestinations.filter((x) => x.id !== siemOne[1]);
+        return route.fulfill({ status: 204 });
+      }
+
+      if (path === '/api/admin/sessions' && method === 'GET') return json(route, sessionList);
+      const sessOne = path.match(/^\/api\/admin\/sessions\/([^/]+)$/);
+      if (sessOne && method === 'DELETE') {
+        const s = sessionList.find((x) => x.id === sessOne[1]);
+        if (s?.isCurrent) return json(route, { error: 'Use Sign out to end your own session.' }, 400);
+        sessionList = sessionList.filter((x) => x.id !== sessOne[1]);
+        return route.fulfill({ status: 204 });
+      }
+      const revokeAll = path.match(/^\/api\/admin\/users\/([^/]+)\/revoke-sessions$/);
+      if (revokeAll && method === 'POST') {
+        const n = sessionList.filter((x) => x.userId === revokeAll[1]).length;
+        sessionList = sessionList.filter((x) => x.userId !== revokeAll[1]);
+        return json(route, { status: 'Revoked', message: `Signed out of ${n} session(s).` });
+      }
+      if (path === '/api/admin/session-policy') {
+        if (method === 'PUT') {
+          const b = route.request().postDataJSON() as { idleTimeoutMinutes?: number; maxConcurrentSessions?: number };
+          sessionPolicy = { ...sessionPolicy, ...b };
+        }
+        return json(route, sessionPolicy);
+      }
+
+      if (path === '/api/admin/api-tokens' && method === 'GET') return json(route, apiTokens);
+      if (path === '/api/admin/api-tokens' && method === 'POST') {
+        const b = route.request().postDataJSON() as { name: string; role: string; teamIds: string[]; expiresInDays: number };
+        if (!['ReadOnly', 'TeamMember', 'TeamLead', 'SecurityAnalyst'].includes(b.role)) return json(route, { error: 'Role not allowed for API tokens.' }, 400);
+        const t = { id: `tok-${apiTokens.length + 1}`, name: b.name, tokenPrefix: 'mst_examples', userId: null, ownerEmail: personas[p].email, role: b.role, teamIds: b.teamIds, createdBy: personas[p].email, createdAt: now.toISOString(), expiresAt: daysAhead(b.expiresInDays), lastUsedAt: null, revokedAt: null, revokedBy: null, state: 'Active' };
+        apiTokens.unshift(t);
+        return json(route, { token: t, secret: 'mst_examplesecretvalue' });
+      }
+      const tokRevoke = path.match(/^\/api\/admin\/api-tokens\/([^/]+)\/revoke$/);
+      if (tokRevoke && method === 'POST') {
+        const t = apiTokens.find((x) => x.id === tokRevoke[1]);
+        if (t) Object.assign(t, { state: 'Revoked', revokedAt: now.toISOString(), revokedBy: personas[p].email });
+        return json(route, { status: 'Revoked', message: 'Token revoked.' });
+      }
       if (path === '/api/admin/schedules' && method === 'GET') return json(route, schedules);
       const runMatch = path.match(/^\/api\/admin\/schedules\/([^/]+)\/run$/);
       if (runMatch && method === 'POST') {

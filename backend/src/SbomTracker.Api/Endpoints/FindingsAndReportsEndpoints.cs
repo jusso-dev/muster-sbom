@@ -93,7 +93,9 @@ public static class FindingsAndReportsEndpoints
                 finding.Severity, finding.CvssScore, finding.IsKev, finding.KevRansomwareUse,
                 finding.PwnWatchActive, finding.CveNowActive, finding.EpssScore, finding.IsDirect);
 
-            return Results.Ok(new FindingDetailDto(ToFindingDto(finding, repos, teams, ticketsMap, DateTimeOffset.UtcNow), comments, audit, breakdown));
+            var vex = await store.GetFindingVexAsync(id, ct);
+            return Results.Ok(new FindingDetailDto(ToFindingDto(finding, repos, teams, ticketsMap, DateTimeOffset.UtcNow), comments, audit, breakdown,
+                vex is null ? null : new FindingVexDto(vex.Justification, vex.ImpactStatement, vex.UpdatedBy, vex.UpdatedAt)));
         });
 
         // Update Finding Triage / Status / Risk Acceptance

@@ -79,7 +79,8 @@ public sealed class SqlMigrationRunner(NpgsqlDataSource dataSource, ILogger<SqlM
                 {
                     execCmd.Transaction = tx;
                     execCmd.CommandText = sql;
-                    execCmd.CommandTimeout = 120;
+                    // Generous: a migration may backfill large tables (008 chains the whole audit log).
+                    execCmd.CommandTimeout = 3600;
                     await execCmd.ExecuteNonQueryAsync(ct);
                 }
 

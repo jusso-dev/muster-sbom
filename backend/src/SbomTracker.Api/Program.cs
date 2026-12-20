@@ -76,6 +76,34 @@ builder.Services.AddHttpClient("threatintel-keyed", c =>
 }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddHttpClient("ticketing", c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient("notifications", c => c.Timeout = TimeSpan.FromSeconds(15));
+// SIEM delivery and Azure managed-identity token endpoints. Redirects are never followed, so tokens can't leak to another host.
+builder.Services.AddHttpClient(SbomTracker.Api.Services.Siem.SiemForwarder.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(30))
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        // Refuse to connect to private, loopback or link-local addresses even if a public name resolves to one.
+        ConnectCallback = async (ctx, ct) =>
+        {
+            var addresses = await System.Net.Dns.GetHostAddressesAsync(ctx.DnsEndPoint.Host, ct);
+            var target = addresses.FirstOrDefault(a => !SbomTracker.Api.Services.Siem.SiemNetwork.IsInternalAddress(a))
+                ?? throw new HttpRequestException($"Refusing to send SIEM events to an internal address ({ctx.DnsEndPoint.Host}).");
+            var socket = new System.Net.Sockets.Socket(target.AddressFamily, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(new System.Net.IPEndPoint(target, ctx.DnsEndPoint.Port), ct);
+                return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+    });
+builder.Services.AddHttpClient(SbomTracker.Api.Services.Siem.AzureMonitorTokenProvider.ImdsClientName, c => c.Timeout = TimeSpan.FromSeconds(5))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+builder.Services.AddHttpClient(SbomTracker.Api.Services.Siem.AzureMonitorTokenProvider.IdentityClientName, c => c.Timeout = TimeSpan.FromSeconds(20))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 
 // Database (NpgsqlDataSource + explicit typed PostgresSbomStore, zero reflection)
 var connectionString = builder.Configuration.GetConnectionString("Postgres")
@@ -102,6 +130,11 @@ builder.Services.AddSingleton<Saml2Service>();
 builder.Services.AddSingleton<IEntraGroupOverageClient, EntraGroupOverageClient>();
 builder.Services.AddSingleton<AuthSessionService>();
 builder.Services.AddSingleton<ProjectAccessResolver>();
+
+// Enterprise controls: tamper-evident audit chain and SIEM forwarding
+builder.Services.AddSingleton<SbomTracker.Api.Services.Audit.AuditChainService>();
+builder.Services.AddSingleton<SbomTracker.Api.Services.Siem.AzureMonitorTokenProvider>();
+builder.Services.AddSingleton<SbomTracker.Api.Services.Siem.SiemForwarder>();
 
 // Azure DevOps & Scanners
 builder.Services.AddSingleton<SbomTracker.Api.Services.GitHub.GitHubSourceClient>();
@@ -160,21 +193,8 @@ if (!app.Environment.IsEnvironment("Testing"))
 
 app.UseCors();
 
-// Session authentication middleware (populates HttpContext.Items[HttpContextUserKey])
-app.Use(async (ctx, next) =>
-{
-    var sessionSvc = ctx.RequestServices.GetRequiredService<AuthSessionService>();
-    var rawToken = sessionSvc.ExtractTokenFromRequest(ctx.Request);
-    if (!string.IsNullOrWhiteSpace(rawToken))
-    {
-        var user = await sessionSvc.ValidateSessionTokenAsync(rawToken, ctx.RequestAborted);
-        if (user is not null)
-        {
-            ctx.Items[AuthSessionService.HttpContextUserKey] = user;
-        }
-    }
-    await next();
-});
+// Session / API-token authentication (populates HttpContext.Items[HttpContextUserKey])
+app.UseMusterAuthentication();
 
 // Map Minimal API endpoints
 app.MapAuthEndpoints();
@@ -182,6 +202,7 @@ app.MapInventoryEndpoints();
 app.MapFindingsAndReportsEndpoints();
 app.MapAdminEndpoints();
 app.MapSchedulerEndpoints();
+app.MapEnterpriseEndpoints();
 
 app.Run();
 

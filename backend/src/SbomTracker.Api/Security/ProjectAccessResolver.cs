@@ -143,8 +143,10 @@ public sealed class ProjectAccessResolver(ISbomStore store)
             // email claim, which the directory can change or reassign (audit X-1b2a5802a3).
             var matched = g.PrincipalType switch
             {
-                "User" => g.PrincipalId.Equals(userIdStr, StringComparison.OrdinalIgnoreCase) ||
-                          g.PrincipalId.Equals(user.EntraOid, StringComparison.OrdinalIgnoreCase),
+                // API tokens act with the token's own scope only, never the creating admin's personal grants.
+                "User" => !user.IsApiToken &&
+                          (g.PrincipalId.Equals(userIdStr, StringComparison.OrdinalIgnoreCase) ||
+                           g.PrincipalId.Equals(user.EntraOid, StringComparison.OrdinalIgnoreCase)),
                 "EntraGroup" => userGroups.Contains(g.PrincipalId),
                 "Team" => userTeams.Contains(g.PrincipalId),
                 _ => false

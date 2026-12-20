@@ -166,3 +166,110 @@ public sealed class PostgresSecurityTests
         Assert.True(SbomTracker.Api.Services.Metrics.MttrCalculator.IsVerifiedFix(verified));
     }
 }
+
+/// <summary>Migration 008 against a real PostgreSQL (opt-in via MUSTER_TEST_PG).</summary>
+public sealed class PostgresAuditChainTests
+{
+    private static readonly string? ConnStr = Environment.GetEnvironmentVariable("MUSTER_TEST_PG");
+
+    [Fact]
+    public async Task DatabaseHash_MatchesCSharp_AndAuditLogIsAppendOnly()
+    {
+        if (string.IsNullOrWhiteSpace(ConnStr)) return; // opt-in
+        var ds = NpgsqlDataSource.Create(ConnStr!);
+        await new SqlMigrationRunner(ds, NullLogger<SqlMigrationRunner>.Instance).RunMigrationsAsync();
+        var store = new PostgresSbomStore(ds);
+
+        // Tricky content: quotes, unicode, nested JSON, null actor and a real actor.
+        await store.AddAuditLogAsync(null, "système@x", "Act\"ion", "Finding", "f-ü", "{\"note\":\"a \\\"quoted\\\" ✓\",\"n\":[1,2,{\"x\":null}]}");
+        await store.AddAuditLogAsync(Guid.NewGuid(), "b@x", "Second", "Report", "r1", "{}");
+
+        // The whole chain (including rows written by earlier tests and the migration) verifies in C#.
+        var prev = SbomTracker.Api.Services.Audit.AuditChain.Genesis;
+        long after = 0, n = 0;
+        while (true)
+        {
+            var page = await store.ReadAuditChainAsync(after, 1000);
+            if (page.Count == 0) break;
+            foreach (var e in page)
+            {
+                Assert.Equal(prev, e.PrevHash);
+                Assert.Equal(SbomTracker.Api.Services.Audit.AuditChain.ComputeHash(e, prev), e.EntryHash);
+                prev = e.EntryHash!;
+                n++;
+            }
+            after = page[^1].Id;
+        }
+        Assert.True(n >= 3);
+
+        await using var conn = await ds.OpenConnectionAsync();
+        foreach (var sql in new[] { "UPDATE audit_logs SET action = 'x' WHERE id = (SELECT MAX(id) FROM audit_logs)",
+                                    "DELETE FROM audit_logs WHERE id = (SELECT MAX(id) FROM audit_logs)",
+                                    "TRUNCATE audit_logs" })
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql;
+            var ex = await Assert.ThrowsAsync<PostgresException>(() => cmd.ExecuteNonQueryAsync());
+            Assert.Contains("append-only", ex.MessageText);
+        }
+
+        // Supplied hashes are ignored: the trigger always computes them.
+        await using (var forged = conn.CreateCommand())
+        {
+            forged.CommandText = "INSERT INTO audit_logs (actor_email, action, entity_type, entity_id, prev_hash, entry_hash) VALUES ('f@x','Forged','X','x','bad','bad') RETURNING prev_hash, entry_hash";
+            await using var r = await forged.ExecuteReaderAsync();
+            await r.ReadAsync();
+            Assert.Equal(prev, r.GetString(0));
+            Assert.NotEqual("bad", r.GetString(1));
+        }
+
+        // A checkpoint signs the head; checkpoints are append-only too.
+        var cp = await store.AddAuditCheckpointAsync(new AuditCheckpointRecord(0, 1, "h", 1, "k", "s", DateTimeOffset.UtcNow));
+        await using (var del = conn.CreateCommand())
+        {
+            del.CommandText = $"DELETE FROM audit_checkpoints WHERE id = {cp.Id}";
+            await Assert.ThrowsAsync<PostgresException>(() => del.ExecuteNonQueryAsync());
+        }
+    }
+
+    [Fact]
+    public async Task SessionsTokensSiemAndVex_RoundTrip()
+    {
+        if (string.IsNullOrWhiteSpace(ConnStr)) return; // opt-in
+        var ds = NpgsqlDataSource.Create(ConnStr!);
+        await new SqlMigrationRunner(ds, NullLogger<SqlMigrationRunner>.Instance).RunMigrationsAsync();
+        var store = new PostgresSbomStore(ds);
+        var user = await store.UpsertUserAsync("oid-" + Guid.NewGuid().ToString("N"), "rt@x", "RT");
+
+        for (var i = 0; i < 3; i++)
+            await store.CreateSessionAsync(new UserSessionRecord(Guid.NewGuid(), user.Id, Guid.NewGuid().ToString("N"), ["ReadOnly"], [], [],
+                null, null, DateTimeOffset.UtcNow.AddHours(1), DateTimeOffset.UtcNow, null, "10.0.0." + i, "agent", "SAML"));
+        var mine = (await store.ListActiveSessionsAsync()).Where(s => s.User.Id == user.Id).ToList();
+        Assert.Equal(3, mine.Count);
+        Assert.All(mine, s => Assert.Equal("SAML", s.Session.AuthMethod));
+        Assert.Equal(2, await store.TrimUserSessionsAsync(user.Id, 1));
+        Assert.Equal(1, await store.DeleteSessionsForUserAsync(user.Id));
+
+        var token = await store.CreateApiTokenAsync(new ApiTokenRecord(Guid.NewGuid(), "ci", "mst_abcdefgh", "hash-" + Guid.NewGuid(), user.Id,
+            "ReadOnly", [Guid.NewGuid()], "a@x", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1), null, null, null));
+        Assert.NotNull(await store.GetApiTokenByHashAsync(token.TokenHash));
+        await store.RevokeApiTokenAsync(token.Id, "a@x");
+        Assert.Null(await store.GetApiTokenByHashAsync(token.TokenHash));
+
+        var d = await store.UpsertSiemDestinationAsync(new SiemDestinationRecord(Guid.Empty, "S", "Sentinel", "https://x.ingest.monitor.azure.com",
+            "ManagedIdentity", "Public", null, null, "dcr-0123456789abcdef0123456789abcdef", "Custom-MusterAudit", null, null, "", true, 5, 0,
+            null, null, "a@x", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow));
+        await store.RecordSiemDeliveryAsync(d.Id, 9, 4, null);
+        await store.RecordSiemDeliveryAsync(d.Id, 3, 0, "boom"); // never moves backwards
+        var after = (await store.GetSiemDestinationAsync(d.Id))!;
+        Assert.Equal(9, after.CursorAuditId);
+        Assert.Equal(4, after.EventsDelivered);
+        Assert.Equal("boom", after.LastError);
+        await store.UpsertSiemDestinationAsync(after with { Name = "S2", CursorAuditId = 0 }); // edit can't rewind
+        Assert.Equal(9, (await store.GetSiemDestinationAsync(d.Id))!.CursorAuditId);
+        await store.DeleteSiemDestinationAsync(d.Id);
+
+        Assert.True(await store.TryAddAppSettingAsync("test." + Guid.NewGuid(), "v", "t"));
+        Assert.False(await store.TryAddAppSettingAsync("mttr.start", "x", "t"));
+    }
+}

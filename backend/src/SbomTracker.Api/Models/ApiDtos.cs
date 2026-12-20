@@ -216,7 +216,8 @@ public sealed record FindingDetailDto(
     FindingListItemDto Finding,
     IReadOnlyList<FindingCommentRecord> Comments,
     IReadOnlyList<AuditLogRecord> AuditTrail,
-    PriorityScoreBreakdownDto PriorityBreakdown);
+    PriorityScoreBreakdownDto PriorityBreakdown,
+    FindingVexDto? Vex = null);
 
 public sealed record PriorityScoreBreakdownDto(
     int TotalScore,
@@ -628,3 +629,106 @@ public sealed record MttrModeOptionDto(string Value, string Label, string Descri
 public sealed record UpdateMttrSettingsRequest(string? StartMode, string? VerificationPolicy = null, int? ReviewWindowHours = null);
 
 public sealed record VerifyResolutionRequest(bool Approve, string? Note);
+
+// =============================================================================
+// Enterprise controls: audit chain, SIEM, sessions, API tokens, VEX
+// =============================================================================
+
+public sealed record AuditLogPageDto(IReadOnlyList<AuditLogRecord> Items, long? NextBeforeId);
+
+public sealed record AuditCheckpointDto(long Id, long LastEntryId, string HeadHash, long EntryCount, string KeyId, DateTimeOffset CreatedAt);
+
+public sealed record AuditIntegrityDto(
+    bool Valid,
+    long EntriesChecked,
+    long? HeadEntryId,
+    string? HeadHash,
+    long? BrokenAtEntryId,
+    string? Problem,
+    int CheckpointsChecked,
+    AuditCheckpointDto? LatestCheckpoint,
+    DateTimeOffset VerifiedAt);
+
+public sealed record SiemDestinationDto(
+    Guid Id,
+    string Name,
+    string Kind,
+    string EndpointUrl,
+    string AuthMode,
+    string AzureCloud,
+    string? TenantId,
+    string? ClientId,
+    string? DcrImmutableId,
+    string? StreamName,
+    string? SplunkIndex,
+    string? SplunkSourceType,
+    bool HasSecret,
+    bool IsEnabled,
+    long CursorAuditId,
+    long EventsDelivered,
+    long PendingEvents,
+    DateTimeOffset? LastDeliveryAt,
+    string? LastError,
+    DateTimeOffset CreatedAt);
+
+public sealed record UpsertSiemDestinationRequest(
+    string Name,
+    string Kind,
+    string EndpointUrl,
+    string AuthMode,
+    string? AzureCloud,
+    string? TenantId,
+    string? ClientId,
+    string? DcrImmutableId,
+    string? StreamName,
+    string? SplunkIndex,
+    string? SplunkSourceType,
+    string? Secret,
+    bool IsEnabled,
+    /// <summary>On create: "Now" (only new events, default) or "Beginning" (replay the whole audit log).</summary>
+    string? StartFrom = null);
+
+public sealed record SiemTestResultDto(bool Success, string Message, string? TokenSource);
+
+public sealed record ActiveSessionDto(
+    Guid Id,
+    Guid UserId,
+    string Email,
+    string DisplayName,
+    string? AuthMethod,
+    string? IpAddress,
+    string? UserAgent,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset LastSeenAt,
+    DateTimeOffset ExpiresAt,
+    DateTimeOffset IdleExpiresAt,
+    bool IsCurrent);
+
+public sealed record SessionPolicyDto(int IdleTimeoutMinutes, int MaxConcurrentSessions, int AbsoluteLifetimeHours);
+
+public sealed record UpdateSessionPolicyRequest(int? IdleTimeoutMinutes, int? MaxConcurrentSessions);
+
+public sealed record ApiTokenDto(
+    Guid Id,
+    string Name,
+    string TokenPrefix,
+    Guid UserId,
+    string OwnerEmail,
+    string Role,
+    IReadOnlyList<Guid> TeamIds,
+    string CreatedBy,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset ExpiresAt,
+    DateTimeOffset? LastUsedAt,
+    DateTimeOffset? RevokedAt,
+    string? RevokedBy,
+    string State);
+
+public sealed record CreateApiTokenRequest(string Name, string Role, IReadOnlyList<Guid>? TeamIds, int ExpiresInDays);
+
+/// <summary>The only time the raw token is returned.</summary>
+public sealed record CreateApiTokenResponse(ApiTokenDto Token, string Secret);
+
+public sealed record FindingVexDto(string? Justification, string? ImpactStatement, string UpdatedBy, DateTimeOffset UpdatedAt);
+
+public sealed record UpdateFindingVexRequest(string? Justification, string? ImpactStatement);

@@ -270,7 +270,8 @@ public sealed class PeriodicSyncWorkerService(
     TicketingService ticketingService,
     INotificationDispatcher notifications,
     EmailEscalationService emailEscalation,
-    ILogger<PeriodicSyncWorkerService> logger)
+    ILogger<PeriodicSyncWorkerService> logger,
+    IServiceProvider? services = null)
 {
 
     /// <summary>
@@ -350,10 +351,24 @@ public sealed class PeriodicSyncWorkerService(
             case ScheduledJobTypes.SessionPurge:
                 await store.PurgeExpiredSessionsAsync(ct);
                 return "Expired sessions purged.";
+            case ScheduledJobTypes.AuditCheckpoint:
+            {
+                var chain = Resolve<SbomTracker.Api.Services.Audit.AuditChainService>();
+                var cp = await chain.CreateCheckpointAsync(ct);
+                return cp is null
+                    ? "No new audit entries since the last checkpoint."
+                    : $"Signed checkpoint {cp.Id} at entry {cp.LastEntryId} ({cp.EntryCount} entries, head {cp.HeadHash[..12]}…).";
+            }
+            case ScheduledJobTypes.SiemForward:
+                return await Resolve<SbomTracker.Api.Services.Siem.SiemForwarder>().ForwardAllAsync(ct);
             default:
                 throw new NotSupportedException($"Unknown job type '{job.JobType}'.");
         }
     }
+
+    private T Resolve<T>() where T : notnull =>
+        (services ?? throw new InvalidOperationException($"{typeof(T).Name} is not available in this host."))
+            .GetService(typeof(T)) is T t ? t : throw new InvalidOperationException($"{typeof(T).Name} is not registered in this host.");
 
     public async Task<int> PollOrganisationAsync(AzureDevOpsOrgRecord org, bool forceScan, string triggeredBy, CancellationToken ct)
     {

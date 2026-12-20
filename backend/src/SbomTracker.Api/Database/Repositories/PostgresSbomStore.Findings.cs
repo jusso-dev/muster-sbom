@@ -528,29 +528,50 @@ public sealed partial class PostgresSbomStore
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    public async Task<IReadOnlyList<AuditLogRecord>> ListAuditLogsAsync(string? entityType = null, string? entityId = null, int limit = 100, CancellationToken ct = default)
+    private const string AuditColumns = "id, actor_id, actor_email, action, entity_type, entity_id, details_json::text, created_at, prev_hash, entry_hash";
+
+    private static AuditLogRecord ReadAudit(NpgsqlDataReader r) => new(
+        r.GetInt64(0), r.IsDBNull(1) ? null : r.GetGuid(1), r.GetString(2), r.GetString(3),
+        r.GetString(4), r.GetString(5), r.GetString(6), r.GetFieldValue<DateTimeOffset>(7),
+        r.IsDBNull(8) ? null : r.GetString(8), r.IsDBNull(9) ? null : r.GetString(9));
+
+    public Task<IReadOnlyList<AuditLogRecord>> ListAuditLogsAsync(string? entityType = null, string? entityId = null, int limit = 100, CancellationToken ct = default) =>
+        SearchAuditLogsAsync(!string.IsNullOrEmpty(entityType) && !string.IsNullOrEmpty(entityId)
+            ? new AuditLogQuery(EntityType: entityType, EntityId: entityId, Limit: limit)
+            : new AuditLogQuery(Limit: limit), ct);
+
+    public async Task<IReadOnlyList<AuditLogRecord>> SearchAuditLogsAsync(AuditLogQuery q, CancellationToken ct = default)
     {
         var list = new List<AuditLogRecord>();
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = conn.CreateCommand();
-        if (!string.IsNullOrEmpty(entityType) && !string.IsNullOrEmpty(entityId))
-        {
-            cmd.CommandText = "SELECT id, actor_id, actor_email, action, entity_type, entity_id, details_json::text, created_at FROM audit_logs WHERE entity_type = @etype AND entity_id = @eid ORDER BY created_at DESC LIMIT @limit";
-            cmd.Parameters.AddWithValue("etype", entityType);
-            cmd.Parameters.AddWithValue("eid", entityId);
-        }
-        else
-        {
-            cmd.CommandText = "SELECT id, actor_id, actor_email, action, entity_type, entity_id, details_json::text, created_at FROM audit_logs ORDER BY created_at DESC LIMIT @limit";
-        }
-        cmd.Parameters.AddWithValue("limit", limit);
+        var where = new List<string>();
+        if (!string.IsNullOrWhiteSpace(q.Actor)) { where.Add("actor_email ILIKE @actor ESCAPE '\\'"); cmd.Parameters.AddWithValue("actor", "%" + EscapeLike(q.Actor.Trim()) + "%"); }
+        if (!string.IsNullOrWhiteSpace(q.Action)) { where.Add("action = @action"); cmd.Parameters.AddWithValue("action", q.Action.Trim()); }
+        if (!string.IsNullOrWhiteSpace(q.EntityType)) { where.Add("entity_type = @etype"); cmd.Parameters.AddWithValue("etype", q.EntityType.Trim()); }
+        if (!string.IsNullOrWhiteSpace(q.EntityId)) { where.Add("entity_id = @eid"); cmd.Parameters.AddWithValue("eid", q.EntityId.Trim()); }
+        if (q.From.HasValue) { where.Add("created_at >= @from"); cmd.Parameters.AddWithValue("from", q.From.Value); }
+        if (q.To.HasValue) { where.Add("created_at < @to"); cmd.Parameters.AddWithValue("to", q.To.Value); }
+        if (q.BeforeId.HasValue) { where.Add("id < @before"); cmd.Parameters.AddWithValue("before", q.BeforeId.Value); }
+        cmd.CommandText = $"SELECT {AuditColumns} FROM audit_logs {(where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : "")} ORDER BY id DESC LIMIT @limit";
+        cmd.Parameters.AddWithValue("limit", Math.Clamp(q.Limit, 1, 10_000));
         await using var r = await cmd.ExecuteReaderAsync(ct);
-        while (await r.ReadAsync(ct))
-        {
-            list.Add(new AuditLogRecord(
-                r.GetInt64(0), r.IsDBNull(1) ? null : r.GetGuid(1), r.GetString(2), r.GetString(3),
-                r.GetString(4), r.GetString(5), r.GetString(6), r.GetFieldValue<DateTimeOffset>(7)));
-        }
+        while (await r.ReadAsync(ct)) list.Add(ReadAudit(r));
+        return list;
+    }
+
+    private static string EscapeLike(string v) => v.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+
+    public async Task<IReadOnlyList<AuditLogRecord>> ReadAuditChainAsync(long afterId, int limit, CancellationToken ct = default)
+    {
+        var list = new List<AuditLogRecord>();
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT {AuditColumns} FROM audit_logs WHERE id > @after ORDER BY id LIMIT @limit";
+        cmd.Parameters.AddWithValue("after", afterId);
+        cmd.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 10_000));
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct)) list.Add(ReadAudit(r));
         return list;
     }
 

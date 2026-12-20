@@ -48,6 +48,8 @@ public static class AuthEndpoints
             var token = sessionSvc.ExtractTokenFromRequest(ctx.Request);
             await sessionSvc.InvalidateSessionAsync(token, ct);
             sessionSvc.ClearSessionCookie(ctx.Response);
+            if (user is not null && ctx.GetCurrentSessionId() is not null)
+                await store.AddAuditLogAsync(user.UserId, user.Email, "Logout", "User", user.UserId.ToString(), "{}", ct);
 
             string? sloUrl = null;
             if (user is not null && !string.IsNullOrWhiteSpace(user.SamlNameId))
@@ -76,7 +78,9 @@ public static class AuthEndpoints
                 persona.DisplayName,
                 persona.EntraGroups,
                 persona.Roles,
-                ct: ct);
+                ct: ct,
+                httpContext: ctx,
+                authMethod: "DevPersona");
 
             sessionSvc.AppendSessionCookie(ctx.Response, rawToken);
             await store.AddAuditLogAsync(user.UserId, user.Email, "DevModeLogin", "User", user.UserId.ToString(), $"{{\"persona\":\"{AuditJson.S(persona.Key)}\"}}", ct);
@@ -168,6 +172,13 @@ public static class AuthEndpoints
                 // Details go to the server log only; the client gets a generic message.
                 ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("SamlAcs")
                     .LogWarning("SAML assertion rejected: {Reason}", ex.Message);
+                // Failed sign-ins go to the audit log (and so to the SIEM) for brute-force and replay detection.
+                // The log is append-only, so unauthenticated writes are capped to stop anyone flooding it.
+                if (FailedLoginAuditBudget.TryTake(AuthSessionService.ClientIp(ctx) ?? "unknown", out var droppedBefore))
+                {
+                    await store.AddAuditLogAsync(null, "anonymous", "SamlLoginFailed", "Auth", "saml",
+                        $"{{\"reason\":\"{AuditJson.S(ex.Message.Length > 200 ? ex.Message[..200] : ex.Message)}\",\"ip\":\"{AuditJson.S(AuthSessionService.ClientIp(ctx))}\",\"suppressedFromThisIp\":{droppedBefore}}}", CancellationToken.None);
+                }
                 return ApiResults.Error(401, "SAML assertion validation failed.");
             }
             finally
@@ -192,11 +203,13 @@ public static class AuthEndpoints
                     groups,
                     samlNameId: assertion.NameId,
                     samlSessionIndex: assertion.SessionIndex,
-                    ct: ct);
+                    ct: ct,
+                    httpContext: ctx,
+                    authMethod: "SAML");
 
                 sessionSvc.AppendSessionCookie(ctx.Response, rawToken);
                 await store.AddAuditLogAsync(user.UserId, user.Email, "SamlLogin", "User", user.UserId.ToString(),
-                    $"{{\"groupsCount\":{groups.Count},\"overage\":{(assertion.HasGroupOverage ? "true" : "false")}}}", ct);
+                    $"{{\"groupsCount\":{groups.Count},\"overage\":{(assertion.HasGroupOverage ? "true" : "false")},\"ip\":\"{AuditJson.S(AuthSessionService.ClientIp(ctx))}\"}}", ct);
 
                 var targetPath = !string.IsNullOrWhiteSpace(relayState) && relayState.StartsWith('/')
                     ? relayState
@@ -221,5 +234,45 @@ public static class AuthEndpoints
             sessionSvc.ClearSessionCookie(ctx.Response);
             return Results.Redirect($"{appOpts.Value.PublicBaseUrl.TrimEnd('/')}/login");
         });
+    }
+}
+
+/// <summary>
+/// Caps unauthenticated audit writes: 10 failed sign-ins per client IP per minute and 300 per minute overall. The next
+/// entry written for an IP records how many were suppressed, so a flood still shows up in the audit log and the SIEM.
+/// </summary>
+internal static class FailedLoginAuditBudget
+{
+    private static readonly object Gate = new();
+    private static long _window;
+    private static int _total;
+    private static readonly Dictionary<string, (int Used, int Dropped)> PerIp = new(StringComparer.Ordinal);
+
+    public static bool TryTake(string ip, out int droppedBefore, int perIpPerMinute = 10, int totalPerMinute = 300)
+    {
+        var window = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 60;
+        lock (Gate)
+        {
+            if (window != _window)
+            {
+                _window = window;
+                _total = 0;
+                // Carry suppressed counts into the next window so they're reported; forget idle IPs.
+                foreach (var k in PerIp.Where(kv => kv.Value.Dropped == 0).Select(kv => kv.Key).ToList()) PerIp.Remove(k);
+                foreach (var k in PerIp.Keys.ToList()) PerIp[k] = (0, PerIp[k].Dropped);
+                if (PerIp.Count > 10_000) PerIp.Clear();
+            }
+            PerIp.TryGetValue(ip, out var cur);
+            if (cur.Used >= perIpPerMinute || _total >= totalPerMinute)
+            {
+                PerIp[ip] = (cur.Used, cur.Dropped + 1);
+                droppedBefore = 0;
+                return false;
+            }
+            droppedBefore = cur.Dropped;
+            PerIp[ip] = (cur.Used + 1, 0);
+            _total++;
+            return true;
+        }
     }
 }

@@ -30,8 +30,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete repository lay
 | ![Team remediation inbox](docs/screenshots/team-reports.png) | ![Per-project access grants for teams, users and Entra groups](docs/screenshots/project-isolation.png) |
 | **Schedules** | **CVE sources & MTTR definition** |
 | ![Built-in scheduler with cron presets, time zones, next runs and run history](docs/screenshots/schedules.png) | ![Built-in and custom CVE sources and the MTTR clock-start setting](docs/screenshots/cve-sources.png) |
-| **Fix verification (proof of remediation)** | |
-| ![A claimed mitigation waiting for the security team to confirm or reject it](docs/screenshots/fix-verification.png) | |
+| **Fix verification (proof of remediation)** | **Tamper-evident audit log** |
+| ![A claimed mitigation waiting for the security team to confirm or reject it](docs/screenshots/fix-verification.png) | ![Hash-chained audit log with chain verification and signed checkpoints](docs/screenshots/audit-log.png) |
+| **SIEM forwarding (Sentinel, Splunk, webhook)** | **Sessions** |
+| ![Sentinel destination using the Azure VM managed identity, and a Splunk HEC destination](docs/screenshots/siem.png) | ![Active sessions with idle timeout, concurrent-session cap and revocation](docs/screenshots/sessions.png) |
+| **API tokens** | |
+| ![Scoped, expiring API tokens shown once at creation](docs/screenshots/api-tokens.png) | |
 | **Sign in** | **Mobile (TeamLead, scoped to one project)** |
 | ![Entra ID SAML sign-in with local dev personas](docs/screenshots/login.png) | <img src="docs/screenshots/mobile-overview.png" alt="Mobile overview" width="280" /> |
 
@@ -47,6 +51,7 @@ Screenshots use fictional demo data (Contoso) served by the Playwright API mock 
 - **Multi-Ecosystem SBOM & Diffing**: Standardised **CycloneDX 1.6 JSON** and **SPDX 2.3 JSON** via `ISbomGenerator` / `IVulnerabilityScanner` wrapping `syft`, `trivy`, and `osv-scanner` plus a native built-in multi-ecosystem manifest/lockfile parser (`.NET`, `Python`, `Node.js/TS`, `Go`, `Rust`, `PHP`, `Ruby`, `Java/Maven/Gradle`, `Swift/CocoaPods`, `Dart/Pub`, `GitHub Actions`, `Azure Pipelines`, and `Dockerfiles`) with snapshot-to-snapshot dependency diffs (`Added`, `Removed`, `Upgraded`, `Downgraded`).
 - **Threat-Intelligence Enrichment & Zero-Reclone Re-evaluation**: Pluggable `IThreatIntelFeed` supporting **OSV / NVD / GHSA**, **CISA KEV**, **FIRST EPSS**, **pwn.watch**, **cve.now**, and custom JSON feeds (e.g., ACSC advisories). Cached in PostgreSQL; feed refreshes automatically re-evaluate all existing SBOMs and recompute priority scores (0–100) without re-cloning repos.
 - **Team Remediation, MTTR, Project Isolation & ACS Email**: Strict per-project access grants (`User`, `EntraGroup`, `Team`) so teams cannot see each other's Azure DevOps projects; global & per-team **Outstanding Remediation Aging & MTTR** scorecards; **Azure Communication Services** HMAC-SHA256 email reminders/nagging with a **Custom Themed Email Template Studio** + live preview; one-click CycloneDX/SPDX/CSV/Printable HTML-PDF exports; **ServiceNow** & **Jira (Cloud/Data Center)** two-way ticketing + auto-ticket rules; and **Webhook / Teams / Slack / SMTP** notifications.
+- **Enterprise controls**: a **tamper-evident, hash-chained audit log** with signed checkpoints, **SIEM forwarding** to Microsoft Sentinel (Azure managed identity, no stored secret), Splunk HEC and signed webhooks, **session governance** (idle timeout, concurrent-session cap, revocation), **scoped API tokens** for automation, and **VEX** exports (OpenVEX and CycloneDX 1.6). See [Enterprise controls](#enterprise-controls).
 - **3 Deployment Modes**:
   1. **Full-Stack Web App** (Docker Compose / Homelab / Container Apps)
   2. **Serverless Azure Functions** ([backend/src/SbomTracker.Functions](backend/src/SbomTracker.Functions)) — timer-triggered scanning, SLA/KEV reminder emails, and weekly team MTTR summary digests
@@ -232,6 +237,65 @@ Published dates from every source become the finding's **disclosed** date, which
 - **Average:** over verified fixes only. Open findings, unproven claims and rejected claims are excluded and shown as separate counts. **Mean time to acknowledge** (disclosure or detection → first assignment or triage) is reported next to it as a responsiveness metric.
 - **Per finding:** each finding's drawer shows its **Remediation timeline** (disclosed → found → acknowledged → fix claimed → proof) and its own time to remediate. Team MTTR, emails and the weekly digest use the same rules.
 - **Upgrading:** migration `007` marks findings that were already Resolved or Mitigated as *awaiting verification*, so old unproven closures don't inflate MTTR. The next verification scan proves or reopens them; mitigations need a person.
+
+## Enterprise controls
+
+### Tamper-evident audit log
+Every audit entry (sign-ins and failed sign-ins, triage, risk acceptances, fix verification, every settings change, exports, token and session actions) is chained: its SHA-256 hash covers its own fields and the previous entry's hash. PostgreSQL computes the hash in a trigger and **refuses `UPDATE`, `DELETE` and `TRUNCATE`** on the audit table, so the application itself can't rewrite history.
+
+- **Verify:** **Settings → Audit log → Verify chain** recomputes every hash and reports the first entry that was changed, inserted, reordered or deleted.
+- **Signed checkpoints:** an hourly job (`audit-checkpoint`) signs the chain head with an HMAC key that is stored only in encrypted form (wrapped by the app's key-encryption key). Each checkpoint also signs the previous one and is announced in the chain. Deleting the newest entries, deleting checkpoints, or swapping the signing key all fail verification. Someone with database access but without the KEK can't rewrite history and re-sign it.
+- **Independent copy:** forwarding to a SIEM (below) keeps a second copy with every entry's hash and the previous hash, so the SIEM can prove the sequence too.
+- **Search and export:** filter by actor, action, entity and date; export as CSV or JSON Lines (exports are audited).
+- **Upgrading:** migration `008` chains existing entries in order and records an `AuditChainSealed` entry saying how many were chained retroactively.
+
+### SIEM forwarding
+**Settings → SIEM** streams the audit log in order to one or more destinations. Each destination has its own cursor: delivery is at-least-once, resumes after an outage, and never skips. The `siem-forward` job runs every minute (configurable in **Schedules**); **Send now** and **Test** are on each destination.
+
+| Destination | Endpoint | Authentication |
+|---|---|---|
+| **Microsoft Sentinel** | Azure Monitor **Logs Ingestion API** (DCR logs-ingestion endpoint or a DCE), stream `Custom-MusterAudit` | **Managed identity** (recommended) or an Entra app registration client secret |
+| **Splunk** | HTTP Event Collector, `https://host:8088/services/collector/event` | HEC token |
+| **Webhook** | Any HTTPS URL | `X-Muster-Signature: sha256=<HMAC-SHA256 of "{X-Muster-Timestamp}.{body}">` |
+
+**Managed identity, no stored secret.** When Muster runs on Azure, choose *Managed identity* and leave the secret empty:
+
+- **Azure VM or VM scale set** (including Docker on the VM): Muster gets tokens from the Instance Metadata Service (`169.254.169.254`). Enable a system-assigned identity on the VM, or attach a user-assigned identity and put its client ID on the destination. The container must be able to reach `169.254.169.254` (the default for Docker bridge networking).
+- **App Service, Container Apps, Functions:** uses `IDENTITY_ENDPOINT` / `IDENTITY_HEADER` automatically.
+- **AKS:** uses workload identity (`AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`).
+
+**Sentinel setup (once):**
+1. In the Log Analytics workspace behind Sentinel, create a custom table `MusterAudit_CL` with columns `TimeGenerated` (datetime), `EventId` (long), `Action`, `ActorEmail`, `ActorId`, `EntityType`, `EntityId` (string), `Details` (dynamic), `EntryHash`, `PrevHash`, `Product` (string).
+2. Create a data collection rule (kind `Direct`) with stream `Custom-MusterAudit` (same columns), transform `source`, output `Custom-MusterAudit_CL`. Copy its **logs ingestion endpoint** and **immutable ID** (`dcr-…`).
+3. Grant the VM's managed identity (or the app registration) **Monitoring Metrics Publisher** on the DCR. Role changes can take up to 30 minutes.
+4. Add the destination in **Settings → SIEM**, press **Test**. The result shows which credential was used (for example *Azure VM managed identity (IMDS)*).
+
+Changing a destination's URL, kind or auth mode requires entering its secret again, so a stored credential can't be redirected elsewhere. Sentinel endpoints must be Azure Monitor ingestion hosts for the chosen cloud, so the managed-identity token can't be sent anywhere else. Webhook and Splunk targets must be public hosts (no localhost, private, link-local or tailnet addresses). Tokens are never followed across redirects and never appear in errors.
+
+### Sessions
+**Settings → Sessions** lists every signed-in session (user, method, client IP, user agent, last activity) and lets an admin revoke one or **sign a user out everywhere**.
+- **Idle timeout** (default 60 minutes, 0 = off) signs out sessions with no activity.
+- **Maximum concurrent sessions** per user (default 0 = unlimited): when exceeded, the oldest sessions are signed out.
+- The absolute lifetime stays `Auth:SessionLifetimeHours`.
+
+### API tokens
+**Settings → API tokens** issues tokens for pipelines and scripts: `Authorization: Bearer mst_…`.
+- Each token has a fixed role (`ReadOnly`, `TeamMember`, `TeamLead` or `SecurityAnalyst`), the teams it may see, and an expiry of at most 365 days. **Tokens can't be SecurityAdmin and are refused on every `/api/admin` route.**
+- The secret is shown once; Muster stores only its SHA-256 hash and the first characters for identification. Last use is recorded; tokens can be revoked at any time. Actions taken with a token are audited under the token's name.
+- A token never inherits its creator's personal project grants, and **Sign out everywhere** on a user also revokes the tokens they created.
+
+### VEX (Vulnerability Exploitability eXchange)
+A team lead or the security team can record **why a finding doesn't affect the product** (OpenVEX justification and an impact statement) in the finding drawer. Each repository exports **OpenVEX v0.2.0** and **CycloneDX 1.6 VEX** from the export bar or `GET /api/repositories/{id}/vex?format=openvex|cyclonedx`:
+- verified fixes → `fixed` / `resolved`; unverified fix claims stay `affected` with an action statement;
+- False Positive or Accepted Risk **with a justification** → `not_affected`; Accepted Risk without one → `affected` with `will_not_fix`. Changing the finding's status clears its VEX statement, so an old justification never carries over;
+- open findings → `affected` (or `under_investigation` while New).
+
+## Upgrade notes (enterprise controls, December 2026)
+
+- Migration `008` makes `audit_logs` **append-only** (triggers block `UPDATE`, `DELETE` and `TRUNCATE`). Retention can no longer be handled by deleting rows; archive by exporting instead. A DBA who must remove data has to drop the triggers, which the chain and checkpoints then reveal.
+- `GET /api/admin/audit-logs` now returns a page `{ items, nextBeforeId }` instead of an array.
+- Two new scheduled jobs: `audit-checkpoint` (hourly) and `siem-forward` (every minute; it does nothing until a destination is enabled).
+- The session idle timeout defaults to **60 minutes**. Change it in **Settings → Sessions** (set 0 to turn it off).
 
 ## Upgrade notes (security audit, December 2026)
 

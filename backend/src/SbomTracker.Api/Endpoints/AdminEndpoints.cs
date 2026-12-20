@@ -503,10 +503,7 @@ public static class AdminEndpoints
             Results.Ok(await store.ListEmailDispatchLogsAsync(limit: 100, ct: ct)))
             .RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
 
-        // Audit Logs
-        admin.MapGet("/audit-logs", async (ISbomStore store, CancellationToken ct) =>
-            Results.Ok(await store.ListAuditLogsAsync(limit: 150, ct: ct)))
-            .RequireRoles(AppRoles.SecurityAdmin, AppRoles.SecurityAnalyst);
+        // Audit log routes live in EnterpriseEndpoints (search, export, chain verification).
     }
 
     private static SamlSettingsDto ToSamlDto(SamlSettingsRecord s) => new(

@@ -31,7 +31,9 @@ public sealed class InMemorySbomStore : ISbomStore
     private readonly ConcurrentDictionary<Guid, SbomReportRecord> _reports = new();
     private readonly ConcurrentDictionary<Guid, List<Guid>> _reportFindings = new();
     private readonly ConcurrentBag<FindingCommentRecord> _comments = [];
-    private readonly ConcurrentBag<AuditLogRecord> _audits = [];
+    private readonly List<AuditLogRecord> _audits = [];
+    private readonly List<AuditCheckpointRecord> _checkpoints = [];
+    private long _auditSeq;
     private readonly ConcurrentDictionary<Guid, TicketingConnectorRecord> _connectors = new();
     private readonly ConcurrentDictionary<Guid, LinkedTicketRecord> _tickets = new();
     private readonly ConcurrentDictionary<Guid, AutoTicketRuleRecord> _autoRules = new();
@@ -61,7 +63,7 @@ public sealed class InMemorySbomStore : ISbomStore
 
     public Task<UserRecord?> GetUserByIdAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_users.GetValueOrDefault(id));
     public Task<IReadOnlyList<UserRecord>> ListUsersAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<UserRecord>>(_users.Values.ToList());
-    public Task<UserSessionRecord> CreateSessionAsync(UserSessionRecord session, CancellationToken ct = default) { _sessions[session.TokenHash] = session; return Task.FromResult(session); }
+    public Task<UserSessionRecord> CreateSessionAsync(UserSessionRecord session, CancellationToken ct = default) { var s = session with { LastSeenAt = session.LastSeenAt ?? DateTimeOffset.UtcNow }; _sessions[session.TokenHash] = s; return Task.FromResult(s); }
     public Task<(UserSessionRecord Session, UserRecord User)?> GetSessionByTokenHashAsync(string tokenHash, CancellationToken ct = default)
     {
         if (_sessions.TryGetValue(tokenHash, out var s) && s.ExpiresAt > DateTimeOffset.UtcNow && _users.TryGetValue(s.UserId, out var u))
@@ -70,6 +72,36 @@ public sealed class InMemorySbomStore : ISbomStore
     }
     public Task DeleteSessionByTokenHashAsync(string tokenHash, CancellationToken ct = default) { _sessions.TryRemove(tokenHash, out _); return Task.CompletedTask; }
     public Task PurgeExpiredSessionsAsync(CancellationToken ct = default) => Task.CompletedTask;
+    public Task TouchSessionAsync(Guid sessionId, DateTimeOffset at, CancellationToken ct = default)
+    {
+        foreach (var (k, v) in _sessions) if (v.Id == sessionId) _sessions[k] = v with { LastSeenAt = at };
+        return Task.CompletedTask;
+    }
+    /// <summary>Test hook: pretend a session has been idle.</summary>
+    public void SetSessionLastSeen(Guid sessionId, DateTimeOffset at) => TouchSessionAsync(sessionId, at);
+    public Task<IReadOnlyList<(UserSessionRecord Session, UserRecord User)>> ListActiveSessionsAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<(UserSessionRecord, UserRecord)>>(_sessions.Values.Where(s => s.ExpiresAt > DateTimeOffset.UtcNow && _users.ContainsKey(s.UserId))
+            .Select(s => (s, _users[s.UserId])).OrderByDescending(x => x.s.LastSeenAt).ToList());
+    public Task<UserSessionRecord?> GetSessionByIdAsync(Guid sessionId, CancellationToken ct = default) =>
+        Task.FromResult(_sessions.Values.FirstOrDefault(s => s.Id == sessionId));
+    public Task DeleteSessionByIdAsync(Guid sessionId, CancellationToken ct = default)
+    {
+        foreach (var (k, v) in _sessions) if (v.Id == sessionId) _sessions.TryRemove(k, out _);
+        return Task.CompletedTask;
+    }
+    public Task<int> DeleteSessionsForUserAsync(Guid userId, CancellationToken ct = default)
+    {
+        var n = 0;
+        foreach (var (k, v) in _sessions) if (v.UserId == userId && _sessions.TryRemove(k, out _)) n++;
+        return Task.FromResult(n);
+    }
+    public Task<int> TrimUserSessionsAsync(Guid userId, int keep, CancellationToken ct = default)
+    {
+        var n = 0;
+        foreach (var (k, _) in _sessions.Where(x => x.Value.UserId == userId).OrderByDescending(x => x.Value.CreatedAt).Skip(Math.Max(0, keep)).ToList())
+            if (_sessions.TryRemove(k, out _)) n++;
+        return Task.FromResult(n);
+    }
 
     public Task<SamlSettingsRecord> GetSamlSettingsAsync(CancellationToken ct = default) => Task.FromResult(_saml);
     public Task<SamlSettingsRecord> SaveSamlSettingsAsync(SamlSettingsRecord settings, CancellationToken ct = default) { _saml = settings; return Task.FromResult(settings); }
@@ -190,6 +222,8 @@ public sealed class InMemorySbomStore : ISbomStore
                 AcknowledgedBy = cur.AcknowledgedBy ?? finding.AcknowledgedBy,
                 DisclosedAt = cur.DisclosedAt is { } d && (finding.DisclosedAt is null || d < finding.DisclosedAt) ? d : finding.DisclosedAt
             };
+        // Mirrors the finding_vex trigger: a status change clears the VEX statement.
+        if (cur is not null && cur.Status != finding.Status) _vex.TryRemove(finding.Id, out _);
         _findings[finding.Id] = finding;
         return Task.CompletedTask;
     }
@@ -230,13 +264,96 @@ public sealed class InMemorySbomStore : ISbomStore
     public Task<IReadOnlyList<FindingCommentRecord>> ListCommentsAsync(Guid? findingId, Guid? reportId, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<FindingCommentRecord>>(_comments.Where(c => (findingId.HasValue && c.FindingId == findingId) || (reportId.HasValue && c.ReportId == reportId)).ToList());
 
+    // Mirrors the Postgres trigger: serialised append, chained SHA-256, microsecond timestamps.
     public Task AddAuditLogAsync(Guid? actorId, string actorEmail, string action, string entityType, string entityId, string detailsJson, CancellationToken ct = default)
     {
-        _audits.Add(new AuditLogRecord(Interlocked.Increment(ref _seq), actorId, actorEmail, action, entityType, entityId, detailsJson, DateTimeOffset.UtcNow));
+        lock (_audits)
+        {
+            var now = DateTimeOffset.UtcNow;
+            now = new DateTimeOffset(now.Ticks - now.Ticks % 10, TimeSpan.Zero);
+            var prev = _audits.Count == 0 ? SbomTracker.Api.Services.Audit.AuditChain.Genesis : _audits[^1].EntryHash!;
+            var e = new AuditLogRecord(++_auditSeq, actorId, actorEmail, action, entityType, entityId, string.IsNullOrWhiteSpace(detailsJson) ? "{}" : detailsJson, now);
+            _audits.Add(e with { PrevHash = prev, EntryHash = SbomTracker.Api.Services.Audit.AuditChain.ComputeHash(e, prev) });
+        }
         return Task.CompletedTask;
     }
+    /// <summary>Test hook standing in for someone editing the database directly.</summary>
+    public void TamperAuditEntry(long id, Func<AuditLogRecord, AuditLogRecord> change)
+    {
+        lock (_audits) { var i = _audits.FindIndex(a => a.Id == id); _audits[i] = change(_audits[i]); }
+    }
+    public void DeleteAuditEntry(long id) { lock (_audits) _audits.RemoveAll(a => a.Id == id); }
+    private List<AuditLogRecord> AuditSnapshot() { lock (_audits) return _audits.ToList(); }
+
     public Task<IReadOnlyList<AuditLogRecord>> ListAuditLogsAsync(string? entityType = null, string? entityId = null, int limit = 100, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<AuditLogRecord>>(_audits.Where(a => entityType is null || (a.EntityType == entityType && a.EntityId == entityId)).OrderByDescending(a => a.CreatedAt).Take(limit).ToList());
+        Task.FromResult<IReadOnlyList<AuditLogRecord>>(AuditSnapshot().Where(a => entityType is null || (a.EntityType == entityType && a.EntityId == entityId)).OrderByDescending(a => a.Id).Take(limit).ToList());
+    public Task<IReadOnlyList<AuditLogRecord>> SearchAuditLogsAsync(AuditLogQuery q, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<AuditLogRecord>>(AuditSnapshot().Where(a =>
+            (string.IsNullOrWhiteSpace(q.Actor) || a.ActorEmail.Contains(q.Actor, StringComparison.OrdinalIgnoreCase)) &&
+            (string.IsNullOrWhiteSpace(q.Action) || a.Action == q.Action) &&
+            (string.IsNullOrWhiteSpace(q.EntityType) || a.EntityType == q.EntityType) &&
+            (string.IsNullOrWhiteSpace(q.EntityId) || a.EntityId == q.EntityId) &&
+            (!q.From.HasValue || a.CreatedAt >= q.From) && (!q.To.HasValue || a.CreatedAt < q.To) &&
+            (!q.BeforeId.HasValue || a.Id < q.BeforeId)).OrderByDescending(a => a.Id).Take(q.Limit).ToList());
+    public Task<IReadOnlyList<AuditLogRecord>> ReadAuditChainAsync(long afterId, int limit, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<AuditLogRecord>>(AuditSnapshot().Where(a => a.Id > afterId).OrderBy(a => a.Id).Take(limit).ToList());
+    public Task<(long LastId, string Hash, long Count)?> GetAuditHeadAsync(CancellationToken ct = default)
+    {
+        var all = AuditSnapshot();
+        return Task.FromResult<(long, string, long)?>(all.Count == 0 ? null : (all[^1].Id, all[^1].EntryHash!, all.Count));
+    }
+    public Task<AuditCheckpointRecord> AddAuditCheckpointAsync(AuditCheckpointRecord c, CancellationToken ct = default)
+    {
+        lock (_checkpoints) { var saved = c with { Id = _checkpoints.Count + 1 }; _checkpoints.Add(saved); return Task.FromResult(saved); }
+    }
+    public Task<IReadOnlyList<AuditCheckpointRecord>> ListAuditCheckpointsAsync(int limit, CancellationToken ct = default)
+    {
+        lock (_checkpoints) return Task.FromResult<IReadOnlyList<AuditCheckpointRecord>>(_checkpoints.OrderByDescending(c => c.Id).Take(limit).ToList());
+    }
+
+    // ---- SIEM, API tokens, VEX ----
+    private readonly ConcurrentDictionary<Guid, SiemDestinationRecord> _siem = new();
+    private readonly ConcurrentDictionary<Guid, ApiTokenRecord> _apiTokens = new();
+    private readonly ConcurrentDictionary<Guid, FindingVexRecord> _vex = new();
+    public Task<IReadOnlyList<SiemDestinationRecord>> ListSiemDestinationsAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<SiemDestinationRecord>>(_siem.Values.OrderBy(d => d.Name).ToList());
+    public Task<SiemDestinationRecord?> GetSiemDestinationAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_siem.GetValueOrDefault(id));
+    public Task<SiemDestinationRecord> UpsertSiemDestinationAsync(SiemDestinationRecord d, CancellationToken ct = default)
+    {
+        var id = d.Id == Guid.Empty ? Guid.NewGuid() : d.Id;
+        var saved = _siem.TryGetValue(id, out var cur) ? d with { Id = id, CursorAuditId = cur.CursorAuditId, EventsDelivered = cur.EventsDelivered } : d with { Id = id };
+        _siem[id] = saved;
+        return Task.FromResult(saved);
+    }
+    public Task DeleteSiemDestinationAsync(Guid id, CancellationToken ct = default) { _siem.TryRemove(id, out _); return Task.CompletedTask; }
+    public Task RecordSiemDeliveryAsync(Guid id, long cursorAuditId, int delivered, string? error, CancellationToken ct = default)
+    {
+        if (_siem.TryGetValue(id, out var d))
+            _siem[id] = d with { CursorAuditId = Math.Max(d.CursorAuditId, cursorAuditId), EventsDelivered = d.EventsDelivered + delivered,
+                LastDeliveryAt = delivered > 0 ? DateTimeOffset.UtcNow : d.LastDeliveryAt, LastError = error };
+        return Task.CompletedTask;
+    }
+    public Task<ApiTokenRecord> CreateApiTokenAsync(ApiTokenRecord t, CancellationToken ct = default) { _apiTokens[t.Id] = t; return Task.FromResult(t); }
+    public Task<IReadOnlyList<ApiTokenRecord>> ListApiTokensAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ApiTokenRecord>>(_apiTokens.Values.OrderByDescending(t => t.CreatedAt).ToList());
+    public Task<(ApiTokenRecord Token, UserRecord User)?> GetApiTokenByHashAsync(string tokenHash, CancellationToken ct = default)
+    {
+        var t = _apiTokens.Values.FirstOrDefault(x => x.TokenHash == tokenHash && x.RevokedAt is null && x.ExpiresAt > DateTimeOffset.UtcNow);
+        return Task.FromResult<(ApiTokenRecord, UserRecord)?>(t is not null && _users.TryGetValue(t.UserId, out var u) ? (t, u) : null);
+    }
+    public Task RevokeApiTokenAsync(Guid id, string revokedBy, CancellationToken ct = default)
+    {
+        if (_apiTokens.TryGetValue(id, out var t) && t.RevokedAt is null) _apiTokens[id] = t with { RevokedAt = DateTimeOffset.UtcNow, RevokedBy = revokedBy };
+        return Task.CompletedTask;
+    }
+    public Task TouchApiTokenAsync(Guid id, DateTimeOffset at, CancellationToken ct = default)
+    {
+        if (_apiTokens.TryGetValue(id, out var t)) _apiTokens[id] = t with { LastUsedAt = at };
+        return Task.CompletedTask;
+    }
+    public Task<FindingVexRecord?> GetFindingVexAsync(Guid findingId, CancellationToken ct = default) => Task.FromResult(_vex.GetValueOrDefault(findingId));
+    public Task<IReadOnlyList<FindingVexRecord>> ListFindingVexAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<FindingVexRecord>>(_vex.Values.ToList());
+    public Task UpsertFindingVexAsync(FindingVexRecord v, CancellationToken ct = default) { _vex[v.FindingId] = v with { UpdatedAt = DateTimeOffset.UtcNow }; return Task.CompletedTask; }
 
     public Task<IReadOnlyList<TicketingConnectorRecord>> ListTicketingConnectorsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<TicketingConnectorRecord>>(_connectors.Values.ToList());
     public Task<TicketingConnectorRecord?> GetTicketingConnectorAsync(Guid id, CancellationToken ct = default) => Task.FromResult(_connectors.GetValueOrDefault(id));
@@ -357,4 +474,5 @@ public sealed class InMemorySbomStore : ISbomStore
     }
     public Task<string?> GetAppSettingAsync(string key, CancellationToken ct = default) => Task.FromResult(_settings.TryGetValue(key, out var v) ? v : null);
     public Task SetAppSettingAsync(string key, string value, string updatedBy, CancellationToken ct = default) { _settings[key] = value; return Task.CompletedTask; }
+    public Task<bool> TryAddAppSettingAsync(string key, string value, string updatedBy, CancellationToken ct = default) => Task.FromResult(_settings.TryAdd(key, value));
 }

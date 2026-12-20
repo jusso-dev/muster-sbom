@@ -93,3 +93,39 @@ test('fix verification', async ({ page }) => {
   await page.getByRole('dialog').getByText('Remediation timeline').waitFor();
   await page.screenshot({ path: shot('fix-verification') });
 });
+
+test('siem', async ({ page }) => {
+  await mockApi(page, { persona: 'admin' });
+  await page.goto('/admin');
+  await page.getByRole('tab', { name: 'SIEM' }).click();
+  await page.getByRole('button', { name: 'Test Sentinel (prod)' }).click();
+  await page.getByText('Token source: Azure VM managed identity (IMDS)').waitFor();
+  await page.screenshot({ path: shot('siem'), fullPage: true });
+});
+
+test('audit log', async ({ page }) => {
+  await mockApi(page, { persona: 'admin' });
+  await page.goto('/admin');
+  await page.getByRole('tab', { name: 'Audit log' }).click();
+  await page.getByRole('button', { name: 'Verify chain' }).click();
+  await page.getByText(/Chain intact/).waitFor();
+  await page.screenshot({ path: shot('audit-log') });
+});
+
+test('sessions', async ({ page }) => {
+  await mockApi(page, { persona: 'admin' });
+  await page.goto('/admin');
+  await page.getByRole('tab', { name: 'Sessions' }).click();
+  await page.getByText('This session').waitFor();
+  await page.screenshot({ path: shot('sessions') });
+});
+
+test('api tokens', async ({ page }) => {
+  await mockApi(page, { persona: 'admin' });
+  await page.goto('/admin');
+  await page.getByRole('tab', { name: 'API tokens' }).click();
+  await page.getByLabel('Token name').fill('release-gate (staging)');
+  await page.getByRole('button', { name: 'Create token' }).click();
+  await page.getByText('Copy it now — Muster stores only a hash.').waitFor();
+  await page.screenshot({ path: shot('api-tokens'), fullPage: true });
+});

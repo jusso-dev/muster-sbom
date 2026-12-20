@@ -238,6 +238,42 @@ dev login on. Not shipped: `backend/tests/**`, `frontend/src/__tests__/**`, `scr
     environment block, together with I4.
 - sinks: dev login exposure, weak KEK, exposed ports.
 
+### Enterprise controls (audit chain, SIEM, sessions, API tokens, VEX)
+- principals: SecurityAdmin (configures everything here), SecurityAnalyst (reads the audit log, verifies the chain, publishes
+  VEX), TeamLead (publishes VEX for their projects), API-token principals (scoped role, never admin), Azure identity
+  endpoints (IMDS, App Service identity, Entra token endpoint), SIEM receivers.
+- invariants:
+  - I29 The audit log is append-only and hash-chained. Enforced: migration `008` triggers `audit_logs_chain` (computes
+    `prev_hash`/`entry_hash` under an advisory lock, ignoring supplied values) and `audit_logs_append_only` /
+    `audit_logs_no_truncate`; `AuditChain.ComputeHash` mirrors `muster_audit_hash` (checked by `PostgresAuditChainTests`).
+  - I30 Tail deletion and history rewrites are detectable without trusting the database: checkpoints are HMAC-signed with
+    a key stored only KEK-wrapped, each signature covers the previous one, every checkpoint is announced in the chain,
+    unknown key ids are rejected, and verification never creates a key while checkpoints exist. Enforced:
+    `AuditChainService.VerifyAsync` / `CreateCheckpointAsync` / `GetKeyAsync`.
+  - I31 SIEM credentials are write-only, encrypted at rest, and invalidated when the endpoint, kind or auth mode
+    changes. Azure Monitor tokens are only sent to `*.ingest.monitor.azure.{com,us,cn}` for the chosen cloud. Webhook
+    and Splunk targets can't be loopback, private, link-local or CGNAT addresses (checked on save and again at
+    connect time). HTTP clients never follow redirects; stored errors carry only Azure error codes, never response
+    bodies or tokens. Enforced: `EnterpriseEndpoints.ValidateSiem` / `BuildSiemRecord`, `SiemNetwork`, `Program.cs`
+    `siem` client `ConnectCallback`, `SiemForwarder.EnsureSuccessAsync` / `Redact`.
+  - I32 API tokens can't be SecurityAdmin, are stored as SHA-256 hashes, expire within 365 days, are refused on
+    `/api/admin/*`, never inherit their creator's personal (User) project grants, die with dev mode when created by a dev
+    persona, and are revoked when their creator is signed out everywhere. Enforced: `EnterpriseEndpoints` create and
+    revoke-sessions, `AuthSessionService.ValidateApiTokenAsync`, `ProjectAccessResolver` (`IsApiToken`),
+    `AuthMiddlewareExtensions.UseMusterAuthentication`.
+  - I33 Sessions expire after the idle timeout and are capped per user; revocation takes effect on the next request.
+    Enforced: `AuthSessionService.AuthenticateAsync`, `CreateUserSessionAsync` (`TrimUserSessionsAsync`).
+  - I34 Client IPs come from the bundled proxy's `X-Real-IP`, or the rightmost non-proxy `X-Forwarded-For` hop, and only
+    when the direct peer is loopback or a private network. Enforced: `AuthSessionService.ClientIp`.
+  - I35 Unauthenticated audit writes (failed SAML sign-ins) are capped per client IP and overall so the append-only log
+    can't be flooded; suppressed counts are reported on the next entry for that IP. Enforced: `FailedLoginAuditBudget`.
+  - I36 A `not_affected` VEX statement needs project Lead access or a security role; Accepted Risk needs a
+    justification to be published as `not_affected`; a status change clears the statement (trigger
+    `vulnerability_findings_clear_vex`); VEX exports only include findings the caller can see. Enforced: `EnterpriseEndpoints` `PUT /api/findings/{id}/vex` and
+    `GET /api/repositories/{id}/vex`.
+- sinks: audit tampering, SIEM credential exfiltration or redirection, token misuse, session hijack persistence,
+  misleading VEX published to customers.
+
 ## Global invariants
 - G1 Every `/api` route except `/api/health`, `/api/auth/*` and `/api/webhooks/*` is in a group with
   `RequireAuthenticated`. Enforced: `AuthSessionService.cs` `RbacExtensions.RequireAuthenticated` (applied in

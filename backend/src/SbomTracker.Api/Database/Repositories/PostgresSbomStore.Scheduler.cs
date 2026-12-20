@@ -198,6 +198,20 @@ public sealed partial class PostgresSbomStore
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    public async Task<bool> TryAddAppSettingAsync(string key, string value, string updatedBy, CancellationToken ct = default)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO app_settings (key, value, updated_by, updated_at) VALUES (@key, @value, @by, NOW())
+            ON CONFLICT (key) DO NOTHING
+            """;
+        cmd.Parameters.AddWithValue("key", key);
+        cmd.Parameters.AddWithValue("value", value);
+        cmd.Parameters.AddWithValue("by", updatedBy);
+        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+    }
+
     public async Task DeleteThreatIntelFeedAsync(string providerKey, CancellationToken ct = default)
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);

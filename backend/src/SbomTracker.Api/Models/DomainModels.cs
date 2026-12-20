@@ -81,6 +81,9 @@ public sealed record AuthenticatedUser(
     public bool IsSecurityAnalyst => Roles.Contains(AppRoles.SecurityAnalyst, StringComparer.OrdinalIgnoreCase);
     public bool HasGlobalVisibility => IsSecurityAdmin || IsSecurityAnalyst;
 
+    /// <summary>An API token acting for automation. It carries only the token's role and teams, never its creator's own grants.</summary>
+    public bool IsApiToken => EntraOid.StartsWith("api-token:", StringComparison.Ordinal);
+
     /// <summary>
     /// The role the user holds IN THIS TEAM. A TeamLead mapping for team A must not grant Lead on team B,
     /// so team-scoped checks use the per-team role, never "any role" x "any team".
@@ -138,7 +141,11 @@ public sealed record UserSessionRecord(
     string? SamlNameId,
     string? SamlSessionIndex,
     DateTimeOffset ExpiresAt,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? LastSeenAt = null,
+    string? IpAddress = null,
+    string? UserAgent = null,
+    string? AuthMethod = null);
 
 public sealed record SamlSettingsRecord(
     string EntityId,
@@ -393,7 +400,109 @@ public sealed record AuditLogRecord(
     string EntityType,
     string EntityId,
     string DetailsJson,
+    DateTimeOffset CreatedAt,
+    string? PrevHash = null,
+    string? EntryHash = null);
+
+/// <summary>A signed statement that the audit chain had <see cref="EntryCount"/> entries ending in <see cref="HeadHash"/>.</summary>
+public sealed record AuditCheckpointRecord(
+    long Id,
+    long LastEntryId,
+    string HeadHash,
+    long EntryCount,
+    string KeyId,
+    string Signature,
     DateTimeOffset CreatedAt);
+
+public sealed record AuditLogQuery(
+    string? Actor = null,
+    string? Action = null,
+    string? EntityType = null,
+    string? EntityId = null,
+    DateTimeOffset? From = null,
+    DateTimeOffset? To = null,
+    long? BeforeId = null,
+    int Limit = 150);
+
+public sealed record SiemDestinationRecord(
+    Guid Id,
+    string Name,
+    string Kind,
+    string EndpointUrl,
+    string AuthMode,
+    string AzureCloud,
+    string? TenantId,
+    string? ClientId,
+    string? DcrImmutableId,
+    string? StreamName,
+    string? SplunkIndex,
+    string? SplunkSourceType,
+    string SecretEncrypted,
+    bool IsEnabled,
+    long CursorAuditId,
+    long EventsDelivered,
+    DateTimeOffset? LastDeliveryAt,
+    string? LastError,
+    string CreatedBy,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt);
+
+public static class SiemKinds
+{
+    public const string Sentinel = "Sentinel";
+    public const string Splunk = "Splunk";
+    public const string Webhook = "Webhook";
+}
+
+public static class SiemAuthModes
+{
+    /// <summary>Azure managed identity (VM IMDS, App Service / Container Apps, or AKS workload identity). No stored secret.</summary>
+    public const string ManagedIdentity = "ManagedIdentity";
+    /// <summary>Entra app registration client secret.</summary>
+    public const string ClientSecret = "ClientSecret";
+    public const string HecToken = "HecToken";
+    public const string HmacSecret = "HmacSecret";
+}
+
+public sealed record ApiTokenRecord(
+    Guid Id,
+    string Name,
+    string TokenPrefix,
+    string TokenHash,
+    Guid UserId,
+    string Role,
+    IReadOnlyList<Guid> TeamIds,
+    string CreatedBy,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset ExpiresAt,
+    DateTimeOffset? LastUsedAt,
+    DateTimeOffset? RevokedAt,
+    string? RevokedBy);
+
+/// <summary>Why a finding does not affect the product, for VEX (OpenVEX justification values).</summary>
+public sealed record FindingVexRecord(
+    Guid FindingId,
+    string? Justification,
+    string? ImpactStatement,
+    string UpdatedBy,
+    DateTimeOffset UpdatedAt);
+
+public static class VexJustifications
+{
+    public const string ComponentNotPresent = "component_not_present";
+    public const string VulnerableCodeNotPresent = "vulnerable_code_not_present";
+    public const string VulnerableCodeNotInExecutePath = "vulnerable_code_not_in_execute_path";
+    public const string VulnerableCodeCannotBeControlledByAdversary = "vulnerable_code_cannot_be_controlled_by_adversary";
+    public const string InlineMitigationsAlreadyExist = "inline_mitigations_already_exist";
+
+    public static readonly string[] All =
+    [
+        ComponentNotPresent, VulnerableCodeNotPresent, VulnerableCodeNotInExecutePath,
+        VulnerableCodeCannotBeControlledByAdversary, InlineMitigationsAlreadyExist
+    ];
+
+    public static bool IsValid(string? value) => value is not null && All.Contains(value, StringComparer.Ordinal);
+}
 
 public sealed record TicketingConnectorRecord(
     Guid Id,
@@ -542,6 +651,8 @@ public static class ScheduledJobTypes
     public const string WeeklyDigest = "WeeklyDigest";
     public const string SessionPurge = "SessionPurge";
     public const string VerifyResolutions = "VerifyResolutions";
+    public const string AuditCheckpoint = "AuditCheckpoint";
+    public const string SiemForward = "SiemForward";
 }
 
 /// <summary>

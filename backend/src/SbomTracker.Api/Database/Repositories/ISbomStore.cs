@@ -12,6 +12,15 @@ public interface ISbomStore
     Task<(UserSessionRecord Session, UserRecord User)?> GetSessionByTokenHashAsync(string tokenHash, CancellationToken ct = default);
     Task DeleteSessionByTokenHashAsync(string tokenHash, CancellationToken ct = default);
     Task PurgeExpiredSessionsAsync(CancellationToken ct = default);
+    /// <summary>Records activity on a session (sliding idle timeout).</summary>
+    Task TouchSessionAsync(Guid sessionId, DateTimeOffset at, CancellationToken ct = default);
+    Task<IReadOnlyList<(UserSessionRecord Session, UserRecord User)>> ListActiveSessionsAsync(CancellationToken ct = default);
+    Task<UserSessionRecord?> GetSessionByIdAsync(Guid sessionId, CancellationToken ct = default);
+    Task DeleteSessionByIdAsync(Guid sessionId, CancellationToken ct = default);
+    /// <summary>Deletes every session of a user; returns how many were removed.</summary>
+    Task<int> DeleteSessionsForUserAsync(Guid userId, CancellationToken ct = default);
+    /// <summary>Keeps the newest <paramref name="keep"/> sessions of a user and deletes the rest; returns how many were removed.</summary>
+    Task<int> TrimUserSessionsAsync(Guid userId, int keep, CancellationToken ct = default);
 
     // SAML & Group Role Mappings
     Task<SamlSettingsRecord> GetSamlSettingsAsync(CancellationToken ct = default);
@@ -86,6 +95,8 @@ public interface ISbomStore
     // App settings
     Task<string?> GetAppSettingAsync(string key, CancellationToken ct = default);
     Task SetAppSettingAsync(string key, string value, string updatedBy, CancellationToken ct = default);
+    /// <summary>Inserts only if the key doesn't exist; returns false when it already did.</summary>
+    Task<bool> TryAddAppSettingAsync(string key, string value, string updatedBy, CancellationToken ct = default);
     Task UpdateFeedSyncStatusAsync(Guid feedId, DateTimeOffset syncedAt, int recordCount, string? error, CancellationToken ct = default);
     Task UpsertThreatIntelEntriesAsync(IReadOnlyList<ThreatIntelEntryRecord> entries, CancellationToken ct = default);
     Task<IReadOnlyList<ThreatIntelEntryRecord>> GetThreatIntelByCvesAsync(IReadOnlyList<string> cveIds, CancellationToken ct = default);
@@ -113,6 +124,34 @@ public interface ISbomStore
 
     Task AddAuditLogAsync(Guid? actorId, string actorEmail, string action, string entityType, string entityId, string detailsJson, CancellationToken ct = default);
     Task<IReadOnlyList<AuditLogRecord>> ListAuditLogsAsync(string? entityType = null, string? entityId = null, int limit = 100, CancellationToken ct = default);
+    /// <summary>Filtered, newest-first page of the audit log (Settings → Audit log, export).</summary>
+    Task<IReadOnlyList<AuditLogRecord>> SearchAuditLogsAsync(AuditLogQuery query, CancellationToken ct = default);
+    /// <summary>Oldest-first page of entries with id &gt; <paramref name="afterId"/> (chain verification, SIEM forwarding).</summary>
+    Task<IReadOnlyList<AuditLogRecord>> ReadAuditChainAsync(long afterId, int limit, CancellationToken ct = default);
+    Task<(long LastId, string Hash, long Count)?> GetAuditHeadAsync(CancellationToken ct = default);
+    Task<AuditCheckpointRecord> AddAuditCheckpointAsync(AuditCheckpointRecord checkpoint, CancellationToken ct = default);
+    /// <summary>Newest first.</summary>
+    Task<IReadOnlyList<AuditCheckpointRecord>> ListAuditCheckpointsAsync(int limit, CancellationToken ct = default);
+
+    // SIEM destinations
+    Task<IReadOnlyList<SiemDestinationRecord>> ListSiemDestinationsAsync(CancellationToken ct = default);
+    Task<SiemDestinationRecord?> GetSiemDestinationAsync(Guid id, CancellationToken ct = default);
+    Task<SiemDestinationRecord> UpsertSiemDestinationAsync(SiemDestinationRecord destination, CancellationToken ct = default);
+    Task DeleteSiemDestinationAsync(Guid id, CancellationToken ct = default);
+    /// <summary>Advances the delivery cursor (only forwards) and records the outcome.</summary>
+    Task RecordSiemDeliveryAsync(Guid id, long cursorAuditId, int delivered, string? error, CancellationToken ct = default);
+
+    // API tokens
+    Task<ApiTokenRecord> CreateApiTokenAsync(ApiTokenRecord token, CancellationToken ct = default);
+    Task<IReadOnlyList<ApiTokenRecord>> ListApiTokensAsync(CancellationToken ct = default);
+    Task<(ApiTokenRecord Token, UserRecord User)?> GetApiTokenByHashAsync(string tokenHash, CancellationToken ct = default);
+    Task RevokeApiTokenAsync(Guid id, string revokedBy, CancellationToken ct = default);
+    Task TouchApiTokenAsync(Guid id, DateTimeOffset at, CancellationToken ct = default);
+
+    // VEX statements
+    Task<FindingVexRecord?> GetFindingVexAsync(Guid findingId, CancellationToken ct = default);
+    Task<IReadOnlyList<FindingVexRecord>> ListFindingVexAsync(CancellationToken ct = default);
+    Task UpsertFindingVexAsync(FindingVexRecord vex, CancellationToken ct = default);
 
     // Ticketing & Notifications
     Task<IReadOnlyList<TicketingConnectorRecord>> ListTicketingConnectorsAsync(CancellationToken ct = default);

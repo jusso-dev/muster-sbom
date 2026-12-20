@@ -20,7 +20,9 @@ test('admin verifies the audit chain and signs a checkpoint', async ({ page }) =
   await page.getByRole('button', { name: /verify chain/i }).click();
   await expect(page.getByText(/chain intact/i)).toBeVisible();
   await page.getByRole('button', { name: /sign checkpoint now/i }).click();
-  await expect(page.getByText(/AuditCheckpointSigned/).first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/Signed checkpoint #\d+|No new audit entries/)).toBeVisible();
+  // The list refreshes by itself: the checkpoint's own chain entry appears without a reload.
+  await expect(page.getByRole('cell', { name: 'AuditCheckpointSigned' }).first()).toBeVisible({ timeout: 15_000 });
 });
 
 test('admin sets the session policy and sees their own session', async ({ page }) => {

@@ -34,6 +34,8 @@ export function AuditLogTab({ canCheckpoint, notify }: { canCheckpoint: boolean;
   const [integrity, setIntegrity] = useState<AuditIntegrity | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [signing, setSigning] = useState(false);
+  // Bumped after actions that write audit entries (verify, checkpoint), so the list shows them straight away.
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -54,7 +56,7 @@ export function AuditLogTab({ canCheckpoint, notify }: { canCheckpoint: boolean;
     return () => {
       cancelled = true;
     };
-  }, [applied]);
+  }, [applied, reloadKey]);
 
   const loadOlder = async () => {
     if (nextBeforeId == null) return;
@@ -74,6 +76,7 @@ export function AuditLogTab({ canCheckpoint, notify }: { canCheckpoint: boolean;
     setVerifying(true);
     try {
       setIntegrity(await api.verifyAuditChain());
+      setReloadKey((k) => k + 1);
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Verification failed');
     } finally {
@@ -87,6 +90,7 @@ export function AuditLogTab({ canCheckpoint, notify }: { canCheckpoint: boolean;
       const r = await api.createAuditCheckpoint();
       notify('message' in r ? r.message : `Signed checkpoint #${r.id} covering ${r.entryCount} entries.`);
       if (integrity) await verify();
+      else setReloadKey((k) => k + 1);
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Could not sign a checkpoint');
     } finally {

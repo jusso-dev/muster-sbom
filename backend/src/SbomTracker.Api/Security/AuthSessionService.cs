@@ -339,21 +339,26 @@ public sealed class AuthSessionService(
         response.Cookies.Delete(authOptions.Value.SessionCookieName, new CookieOptions { Path = "/" });
     }
 
+    /// <summary>
+    /// An explicit Authorization: Bearer credential wins over the browser cookie, so a request made with a scoped API
+    /// token is always limited to that token, even if it also carries an admin's session cookie.
+    /// </summary>
     public string? ExtractTokenFromRequest(HttpRequest request)
     {
-        if (request.Cookies.TryGetValue(authOptions.Value.SessionCookieName, out var cookieToken) &&
-            !string.IsNullOrWhiteSpace(cookieToken))
-        {
-            return cookieToken;
-        }
-
         if (request.Headers.TryGetValue("Authorization", out var authHeader))
         {
             var val = authHeader.ToString();
             if (val.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-                return val["Bearer ".Length..].Trim();
+            {
+                var bearer = val["Bearer ".Length..].Trim();
+                if (bearer.Length > 0) return bearer;
+            }
         }
-        return null;
+
+        return request.Cookies.TryGetValue(authOptions.Value.SessionCookieName, out var cookieToken) &&
+               !string.IsNullOrWhiteSpace(cookieToken)
+            ? cookieToken
+            : null;
     }
 
     public static string HashToken(string rawToken) =>

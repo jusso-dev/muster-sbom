@@ -29,8 +29,11 @@ test('admin sets the session policy and sees their own session', async ({ page }
   await signIn(page, 'security-admin');
   await page.goto('/admin');
   await page.getByRole('tab', { name: 'Sessions' }).click();
-  await page.getByLabel(/idle timeout/i).fill('45');
-  await page.getByRole('button', { name: /save/i }).first().click();
+  const idle = page.getByLabel(/idle timeout/i);
+  await expect(idle).not.toHaveValue(''); // wait for the saved policy to load before editing
+  await idle.fill('45');
+  await page.getByRole('button', { name: 'Save policy' }).click();
+  await expect(page.getByText('Session policy saved.')).toBeVisible();
   await expect(page.getByText(/this session/i)).toBeVisible();
   const policy = await (await page.request.get('/api/admin/session-policy')).json();
   expect(policy.idleTimeoutMinutes).toBe(45);
@@ -40,12 +43,13 @@ test('admin creates an API token, it works on the API and is blocked from admin,
   await signIn(page, 'security-admin');
   await page.goto('/admin');
   await page.getByRole('tab', { name: 'API tokens' }).click();
-  await page.getByLabel(/^name$/i).fill('live-e2e-ci');
-  await page.getByLabel(/role/i).selectOption('SecurityAnalyst');
-  await page.getByRole('button', { name: /create token/i }).click();
-  const secretBox = page.getByText(/^mst_/).first();
-  await expect(secretBox).toBeVisible();
-  const secret = (await secretBox.textContent())!.trim();
+  await page.getByLabel('Token name').fill('live-e2e-ci');
+  await page.getByLabel('Token role').selectOption('SecurityAnalyst');
+  await page.getByRole('button', { name: 'Create token' }).click();
+  const secretBox = page.getByLabel('New API token');
+  await expect(secretBox).toContainText('mst_');
+  const secret = ((await secretBox.inputValue().catch(() => null)) ?? (await secretBox.textContent()) ?? '').trim();
+  expect(secret).toMatch(/^mst_/);
 
   const ok = await page.request.get('/api/findings', { headers: { Authorization: `Bearer ${secret}` } });
   expect(ok.status()).toBe(200);
@@ -53,7 +57,7 @@ test('admin creates an API token, it works on the API and is blocked from admin,
   expect(admin.status()).toBe(403);
 
   page.once('dialog', (d) => d.accept());
-  await page.getByRole('row', { name: /live-e2e-ci/ }).getByRole('button', { name: /revoke/i }).click();
+  await page.getByRole('button', { name: 'Revoke token live-e2e-ci' }).click();
   await expect(page.getByRole('row', { name: /live-e2e-ci/ }).getByText('Revoked')).toBeVisible();
   const revoked = await page.request.get('/api/findings', { headers: { Authorization: `Bearer ${secret}` } });
   expect(revoked.status()).toBe(401);

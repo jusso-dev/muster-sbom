@@ -535,6 +535,12 @@ public sealed class EnterpriseControlsTests
         var roFindings = await (await client.SendAsync(Req(HttpMethod.Get, "/api/findings", ro.GetProperty("secret").GetString()!))).Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(0, roFindings.GetArrayLength());
 
+        // A token sent alongside an admin's session cookie still acts as the token, not the admin.
+        var both = new HttpRequestMessage(HttpMethod.Get, "/api/admin/audit-logs");
+        both.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ro.GetProperty("secret").GetString());
+        both.Headers.Add("Cookie", $"sbom_session={admin}");
+        Assert.Equal(HttpStatusCode.Forbidden, (await client.SendAsync(both)).StatusCode);
+
         // Unknown mst_ tokens are rejected without falling back to session lookup.
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.SendAsync(Req(HttpMethod.Get, "/api/findings", "mst_nope"))).StatusCode);
     }

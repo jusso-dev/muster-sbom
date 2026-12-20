@@ -202,6 +202,10 @@ public sealed class PostgresAuditChainTests
         }
         Assert.True(n >= 3);
 
+        // Ids are consecutive: the trigger is the only thing that takes sequence values.
+        await using (var gaps = ds.CreateCommand("SELECT COUNT(*) FROM (SELECT id - LAG(id) OVER (ORDER BY id) AS d FROM audit_logs) x WHERE d <> 1"))
+            Assert.Equal(0L, (long)(await gaps.ExecuteScalarAsync())!);
+
         await using var conn = await ds.OpenConnectionAsync();
         foreach (var sql in new[] { "UPDATE audit_logs SET action = 'x' WHERE id = (SELECT MAX(id) FROM audit_logs)",
                                     "DELETE FROM audit_logs WHERE id = (SELECT MAX(id) FROM audit_logs)",

@@ -73,6 +73,9 @@ BEGIN
     RAISE EXCEPTION '% is append-only: % is not allowed', TG_TABLE_NAME, TG_OP USING ERRCODE = 'insufficient_privilege';
 END $$;
 
+-- The trigger assigns ids itself (inside the lock), so the column default must not also consume a sequence value.
+ALTER TABLE audit_logs ALTER COLUMN id DROP DEFAULT;
+
 DROP TRIGGER IF EXISTS audit_logs_chain ON audit_logs;
 CREATE TRIGGER audit_logs_chain BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION muster_audit_chain();
 DROP TRIGGER IF EXISTS audit_logs_append_only ON audit_logs;
